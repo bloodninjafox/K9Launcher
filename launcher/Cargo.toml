@@ -1,0 +1,41 @@
+[package]
+name = "k9menu"
+description = "Stitch K9 Launcher menu."
+version = "2.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "K9Launcher"
+path = "src/main.rs"
+
+[lib]
+name = "k9cursor"
+path = "src/cursor.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_GdiPlus",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_Environment",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

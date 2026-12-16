@@ -1,0 +1,35 @@
+# K9Launcher changelog
+
+Build IDs match the first eight characters of @darner.exe@’s SHA-256 hash. Older notes describe the controls and requirements of their own builds.
+
+## [e708c46a](releases/e708c46a.md) · December 16, 2026
+
+- Composite the 4K interface into a 1440p output on supported display paths.
+- Show native FPS, frame pacing, system RAM and GPU memory in the redesigned F9 panel.
+- Reuse memory for shader decompression and reduce pressure during resource transfers.
+- Add the optional Apex ANR frame generator and pre-interpolation processing for compatible NVIDIA DLSS-G configurations.
+- Select hardware shader execution reordering for eligible ray workloads.
+
+## [df3b3fde](releases/df3b3fde.md) · December 15, 2026
+
+Added display modes, optional Intel XeSS, DLSS Ray Reconstruction, adaptive reflections and experimental Frame Warp support. Updated texture transfers and GPU resource tracking.
+
+## [1498663c](releases/1498663c.md) · December 9, 2026
+
+Added monitor-based output selection and DLAA. Improved reuse of ray-tracing structures.
+
+## [579d08e1](https://git.gtahub.st/stitch_tha_k9_420/K9Launcher/releases/tag/build-579d08e1) · December 7, 2026
+
+Fixed glass flicker and duplicate game startup.
+
+## [e1d3a3bd](releases/e1d3a3bd.md) · December 6, 2026
+
+Updated the launcher and compatibility engine.
+
+## [45209b07](releases/45209b07.md) · December 4, 2026
+
+Introduced the paw-print settings screen and settings-first startup.
+
+## [7d77e2f9](releases/7d77e2f9.md) · December 4, 2026
+
+First experimental Windows portable release.

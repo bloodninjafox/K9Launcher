@@ -1,0 +1,148 @@
+# K9Launcher
+
+K9Launcher runs an Xbox Series title on Windows through a DirectX 12 compatibility engine. Open **K9Launcher.exe** to choose your display, graphics and controls before playing. Press **F9** in game to see native FPS, frame times and memory use.
+
+**Build `e708c46a` · December 16, 2026 · Windows x64 · Experimental**
+
+[**Windows x64 portable ZIP**](https://github.com/bloodninjafox/K9Launcher/releases/download/build-e708c46a/K9Launcher-e708c46a-portable.zip) · [Optional XeSS ZIP](https://github.com/bloodninjafox/K9Launcher/releases/download/build-e708c46a/K9Launcher-e708c46a-XeSS.zip) · [Source ZIP](https://github.com/bloodninjafox/K9Launcher/releases/download/build-e708c46a/K9Launcher-e708c46a-source.zip) · [SHA-256 checksums](https://github.com/bloodninjafox/K9Launcher/releases/download/build-e708c46a/SHA256SUMS.txt)
+
+[Download from GTAHub](https://git.gtahub.st/stitch_tha_k9_420/K9Launcher/releases/tag/build-e708c46a) · [Release notes](releases/e708c46a.md) · [Changelog](CHANGELOG.md) · [Build from source](engine/README.md)
+
+> **Bring your own game files.** Choose the complete folder containing `game_scarlett_master.exe`. The downloads contain no game executable, assets, saves or personal settings.
+
+## Start playing
+
+1. Download the **portable ZIP** above. The source ZIP is for developers.
+2. Extract the entire folder somewhere writable, such as `C:\Games\K9Launcher`. Keep `darner.exe`, the DLLs and the subfolders together.
+3. Open **K9Launcher.exe**. Under **GAME**, select **Browse** and choose your copy of `game_scarlett_master.exe`. Leave the original game files in place.
+4. Under **PICTURE**, start with **This monitor** and choose an upscaler. Under **SCREEN**, pick the display mode you prefer. Select **CONTROLS** to enable mouse and keyboard or use a controller.
+5. Press **Play**. The first launch may spend several minutes preparing shaders. The same can happen after an engine or graphics driver update.
+
+**Using Intel XeSS?** Download the [Optional XeSS ZIP](https://github.com/bloodninjafox/K9Launcher/releases/download/build-e708c46a/K9Launcher-e708c46a-XeSS.zip) as well. Extract both ZIPs into the same parent directory and merge the matching folders. Check that `libxess.dll` sits beside `darner.exe`, then reopen K9Launcher. DLSS and DLAA work with the main portable download alone.
+
+**Upgrading?** Extract the portable ZIP into a fresh folder. Point your desktop shortcut at the new `K9Launcher.exe`. Keep `shared-scratch.dll`, `darner.exe` and the included subfolders together. Your saved preferences carry over. Keep the previous folder until you have checked the new version.
+
+## What changed in e708c46a
+
+| Change | What you’ll see |
+| --- | --- |
+| 1440p output | On the Series X profile, the engine can combine the 4K interface with the 2560 × 1440 scene before presenting it. Menus retain their high-resolution source without requiring a 4K output. |
+| F9 performance panel | Check native FPS, frame times, GPU waits, VRAM budget and total system RAM use. The panel prepares its text and samples Windows counters in the background. |
+| Shader storage | The launcher automatically uses the included Goose memory helper to reuse temporary space when restoring compressed shader code. |
+| Frame generation | **FRAMES → Frame generator** now offers **Apex ANR (beta)** for a separate Apex installation. Regular DLSS and FSR choices remain available. |
+
+### Native 1440p
+
+With the Series X profile, select **2560 × 1440** in **PICTURE** and set **Upscaler** to **Off**. In **FRAMES**, turn frame generation **Off**. Choose the display mode in **SCREEN** and press **Play**. The **F9** panel reports the rate of frames rendered by the game. At 30 FPS, each frame has about 33.3 ms. Watch for spikes while moving through a scene, even if the average looks good.
+
+## Choosing a graphics setup
+
+| Goal | Start here |
+| --- | --- |
+| A sharp image at your display resolution | Select **This monitor** and **DLAA** on RTX, or **XeSS Native** on compatible hardware. |
+| More rendered frames | Start with **Quality**. Try **Balanced** or **Performance** if the GPU is still the limit. Lowering output resolution also reduces the work per frame. |
+| Smoother motion | Choose **FRAMES** and enable frame generation on supported hardware. Check the rendered FPS separately with frame generation off. |
+| Lower input delay | Try **Reflex** on a supported NVIDIA card. For the experimental Frame Warp path, see the requirements below. |
+| Comparing lighting | Enable hardware ray tracing and DLSS, then try **DLSS Ray Reconstruction**. Restart after changing it and compare the same view. |
+
+**This monitor** uses the largest supported output that fits the display holding the launcher when you press Play. Move the launcher to the display you want before starting. **Fast CPU cores** lets you prioritize the game's demanding work on performance cores on supported hybrid processors.
+
+### Included and optional components
+
+The portable build includes DirectX 12 and Visual C++ runtime components, NVIDIA Streamline, DLSS Super Resolution, Frame Generation and Ray Reconstruction. Hardware and driver support still determine which options work.
+
+- **Apex ANR (beta)** is optional. It requires its own matching engine, proxy and model files in the `anr` folder. See the [Apex setup guide](APEX.md). For the standard portable installation, use DLSS, FSR or frame generation Off.
+- **Reflex 2 Frame Warp** is experimental. It needs a compatible NVIDIA runtime in the `reflex2` folder next to `darner.exe` (`reflex2\nvngx_latewarp.dll`). Select DLSS, set Reflex to **On** or **Boost**, and turn frame generation **Off**. Without that runtime the launcher skips Frame Warp. Regular Reflex can still be used.
+- **RenoDX neural rendering** is an optional third-party add-on. If you use it, install [ReShade](https://reshade.me/) with full add-on support for `darner.exe` using DirectX 10/11/12. Its `dxgi.dll` and `ReShade.ini` sit beside `darner.exe` along with your separately supplied `renodx-dlss5.addon64` and `nvngx_dlssnr.dll`. The **DLSS 5** tab controls the installed add-on. Each extra pass increases GPU work. These files are separate from the included DLSS features.
+
+## Requirements
+
+- Windows 10 or 11, 64-bit, with an x86-64-v3 compatible CPU supporting AVX2, FMA and BMI2.
+- A DirectX 12 GPU and a current driver. DLSS requires a compatible NVIDIA RTX GPU. DLSS Frame Generation requires an RTX 40 series or newer. AMD GPU coverage is more limited.
+- Your own complete game folder, space for shader caches and sufficient system and video memory for the resolution you choose.
+
+## Controls
+
+**Anytime**
+
+| Key | What it does |
+| --- | --- |
+| Click the game picture | Capture the mouse |
+| **F11** or the Windows key | Free the mouse, and press again to capture it. Use F11 when the Windows key doesn't reach the game, for example over Parsec. |
+| Alt+Tab | Free the mouse and switch windows |
+| F10 | Open or close the settings menu over the game |
+| F9 | Show or hide native FPS, frame timing, RAM and VRAM usage |
+| F12 | Open or close the K9 mod menu, when it's installed (RB + d-pad left on a controller) |
+
+In **K9 SETTINGS**, use Up and Down to move, Left and Right to adjust, Enter to select and Esc to go back. Tab or Page Up and Page Down switch pages. While the menu is open, the game gets no input.
+
+**Playing with mouse and keyboard** (turn on **Mouse and keyboard** in the launcher's CONTROLS tab)
+
+| Mouse or key | Controller button |
+| --- | --- |
+| Mouse | Right stick (look) |
+| W A S D | Left stick (move) |
+| Left click, or X | Right trigger |
+| Right click, or Z | Left trigger |
+| Shift or Enter | A |
+| Space | X |
+| R or Backspace | B |
+| F | Y |
+| Tab, or mouse button 4 | Left bumper |
+| Q, or mouse button 5 | Right bumper |
+| C | Left stick click |
+| Ctrl, or middle click | Right stick click |
+| Arrow keys, or 1 2 3 4 | D-pad up, down, left, right |
+| E | D-pad right |
+| Mouse wheel up / down | D-pad left / right in play. Zoom in / out (right / left trigger) on the map and other paused screens |
+| Esc, P or M | Menu |
+| V | View |
+
+On-screen prompts show these keys instead of Xbox buttons. A controller works too.
+
+## Settings and troubleshooting
+
+Launcher preferences and logs live in `%LOCALAPPDATA%\revictory`. The most recent run is recorded in `%LOCALAPPDATA%\revictory\logs\launcher-output.txt`. Save a copy before starting the game again.
+
+| Symptom | What to try |
+| --- | --- |
+| The launcher opens but the game does not | Check the executable selected in **GAME**. Extract a fresh portable ZIP and verify that the **D3D12**, **nvidia-sdk** and **shader-replace** folders are beside `darner.exe`. |
+| The game pauses on first launch | Allow shader preparation to finish. Entering the world can also hitch while rendering resources load. |
+| Textures flash or disappear | Disable **Targeted GPU barriers** in **ENGINE** and restart. Compare the same scene. |
+| Reflections, glass or lighting look wrong | Disable **DLSS Ray Reconstruction** under **LIGHT** and compare. If you use optional add-ons, check the same scene with them disabled. |
+| Frame Warp is unavailable | Check the separate runtime, select DLSS, enable Reflex and disable frame generation. |
+| Apex reports a missing file or mismatched engine | Select DLSS or disable frame generation, then [update the isolated Apex copy](APEX.md). |
+| The RAM figure looks higher than the game process | **System RAM used** covers Windows and all running apps. The VRAM figure uses a separate GPU budget. |
+| A graphics change pauses the game | Some in-game settings rebuild the renderer. Wait for the picture to return before changing another setting. |
+
+This is an experimental build. Scene complexity, streaming and ray tracing can still cause stutters, and some foliage and lighting effects may render incorrectly. A steady 30 FPS is not guaranteed.
+
+When [reporting an issue](https://git.gtahub.st/stitch_tha_k9_420/K9Launcher/issues), include the build ID, GPU, driver, resolution, upscaler, frame generation state and steps to reproduce it. Remove private paths from logs and keep game files and saves out of reports.
+
+## Source and release history
+
+The [settings launcher](launcher) starts the [DirectX 12 engine](engine). The [Goose helper](shared-scratch) supplies reusable shader memory. Build IDs are the first eight characters of the engine executable’s SHA-256 hash. The checksum file covers the downloadable archives.
+
+See the [changelog](CHANGELOG.md) for older builds. Download releases from [GitHub](https://github.com/bloodninjafox/K9Launcher/releases) or [GTAHub](https://git.gtahub.st/stitch_tha_k9_420/K9Launcher/releases).
+
+## Credits and license
+
+- [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and its contributors is the base of the engine.
+- [CNF-Larp](https://git.gtahub.st/recklessfish/CNF-Larp) is the fork this engine continues from. It credits [XCL](https://github.com/ivall/xcl) as a behavior reference.
+- Pipeline and ray-tracing fixes ported from gamingwithhomie's larp fork (#1277, #1202).
+- Additional fixes and references come from the following projects.
+  - larpcity's larp.
+  - VictoryX.
+  - [POLSKAGUROM](https://github.com/polackangry/POLSKAGUROM) (Gimzzy Larp 2.0).
+  - GIMZZY's larp v4.0.4, including the paused-state addresses behind the map zoom, from Darner's mouse hook.
+  - [VIctoryLarp2077](https://git.gtahub.st/DeV2047/VIctoryLarp2077), including larpcity's NVIDIA static-sampler order fix.
+  - Whiplash (clears in groups of 16, save loading).
+  - [Freeport](https://github.com/rreeshant-dot/freeport) (smart barriers, ray-query guards, the DirectStorage RAM cache).
+  - [Darner](https://git.gtahub.st/TrustNo1/Darner) for the adaptive reflections approach.
+  - [larpcity](https://git.gtahub.st/github/git.larpcity.xyz--larpcity--larp) for work on GPU memory, ray tracing and submission timing.
+- [ReVIctory](https://github.com/ReTerryDavis/ReVIctory) was the base of earlier K9Launcher builds, and [Leila](https://github.com/tshadofr/Leila) the engine the launcher's menu was first made for.
+- The memory helper uses [Goose](https://aardappel.github.io/goose/). Its runtime license is in `licenses/Goose-LICENSE.txt` in the portable ZIP.
+- The optional Intel XeSS package carries the Intel Simplified Software License. See the two Intel notices in its `licenses` folder.
+- NVIDIA Streamline, DLSS and Reflex are NVIDIA's and keep their own licenses (in the zip's `licenses` and `nvidia-sdk` folders).
+
+Source is GPL-3.0-or-later. See [LICENSE](LICENSE). K9Launcher is not affiliated with the game's developer or publisher, Microsoft or NVIDIA.

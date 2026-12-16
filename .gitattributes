@@ -1,0 +1,9 @@
+# Shader bytecode, artwork and BCPack tables must stay byte-identical.
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+*.jpg binary
+*.png binary
+*.ico binary
+*.bin binary
+*.dxil binary
