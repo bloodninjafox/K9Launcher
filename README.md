@@ -6,21 +6,56 @@ K9Launcher runs an Xbox Series title on Windows through a DirectX 12 compatibili
 
 [**Windows x64 portable ZIP**](https://github.com/bloodninjafox/K9Launcher/releases/download/build-e708c46a/K9Launcher-e708c46a-portable.zip) · [Optional XeSS ZIP](https://github.com/bloodninjafox/K9Launcher/releases/download/build-e708c46a/K9Launcher-e708c46a-XeSS.zip) · [Source ZIP](https://github.com/bloodninjafox/K9Launcher/releases/download/build-e708c46a/K9Launcher-e708c46a-source.zip) · [SHA-256 checksums](https://github.com/bloodninjafox/K9Launcher/releases/download/build-e708c46a/SHA256SUMS.txt)
 
-[Download from GTAHub](https://git.gtahub.st/stitch_tha_k9_420/K9Launcher/releases/tag/build-e708c46a) · [Release notes](releases/e708c46a.md) · [Changelog](CHANGELOG.md) · [Build from source](engine/README.md)
+[**Setup guide**](#setup-guide) · [Download from GTAHub](https://git.gtahub.st/stitch_tha_k9_420/K9Launcher/releases/tag/build-e708c46a) · [Release notes](releases/e708c46a.md) · [Changelog](CHANGELOG.md) · [Build from source](engine/README.md)
 
 > **Bring your own game files.** Choose the complete folder containing `game_scarlett_master.exe`. The downloads contain no game executable, assets, saves or personal settings.
 
-## Start playing
+## Setup guide
 
-1. Download the **portable ZIP** above. The source ZIP is for developers.
-2. Extract the entire folder somewhere writable, such as `C:\Games\K9Launcher`. Keep `darner.exe`, the DLLs and the subfolders together.
-3. Open **K9Launcher.exe**. Under **GAME**, select **Browse** and choose your copy of `game_scarlett_master.exe`. Leave the original game files in place.
-4. Under **PICTURE**, start with **This monitor** and choose an upscaler. Under **SCREEN**, pick the display mode you prefer. Select **CONTROLS** to enable mouse and keyboard or use a controller.
-5. Press **Play**. The first launch may spend several minutes preparing shaders. The same can happen after an engine or graphics driver update.
+### 1. Install or update
 
-**Using Intel XeSS?** Download the [Optional XeSS ZIP](https://github.com/bloodninjafox/K9Launcher/releases/download/build-e708c46a/K9Launcher-e708c46a-XeSS.zip) as well. Extract both ZIPs into the same parent directory and merge the matching folders. Check that `libxess.dll` sits beside `darner.exe`, then reopen K9Launcher. DLSS and DLAA work with the main portable download alone.
+1. Use **Windows 10 or 11 x64** with a DirectX 12 graphics driver. The native DLAA setup below requires a compatible NVIDIA RTX GPU. See [Requirements](#requirements) for CPU and GPU details.
+2. Download the **Windows x64 portable ZIP** from [GitHub](https://github.com/bloodninjafox/K9Launcher/releases/tag/build-e708c46a) or [GTAHub](https://git.gtahub.st/stitch_tha_k9_420/K9Launcher/releases/tag/build-e708c46a). Choose `K9Launcher-e708c46a-portable.zip` under the release downloads. The source archives are for developers.
+3. Extract the entire ZIP into a writable folder such as `C:\Games\K9Launcher`. Keep `K9Launcher.exe`, `darner.exe`, `shared-scratch.dll`, the other DLLs and the `D3D12`, `nvidia-sdk` and `shader-replace` folders together. Leave the game files in their original location.
+4. Open **K9Launcher.exe**. To see settings on every launch, point your desktop shortcut to that file. In **GAME → Browse**, select `game_scarlett_master.exe` in your complete game folder.
+5. Connect a controller or enable **CONTROLS → Mouse and keyboard**. In the game, **Enter** maps to **A** and **Backspace** maps to **B**. See [Controls](#controls) for the full layout.
 
-**Upgrading?** Extract the portable ZIP into a fresh folder. Point your desktop shortcut at the new `K9Launcher.exe`. Keep `shared-scratch.dll`, `darner.exe` and the included subfolders together. Your saved preferences carry over. Keep the previous folder until you have checked the new version.
+**Upgrading from an earlier build?** Extract to a fresh folder and change the shortcut target. Preferences carry over. Keep the old folder until you have checked the new build. If you already have `e708c46a`, you can apply the settings below without downloading it again.
+
+### 2. Configure native 1440p on NVIDIA RTX
+
+This setup keeps hardware ray tracing and full texture detail. **DLAA** renders at 2560 × 1440 and applies anti-aliasing at that resolution. The portable ZIP includes the required NVIDIA components. You can leave Apex, XeSS, RenoDX and Frame Warp uninstalled.
+
+Take a screenshot of your current settings before changing them. Apply the rows below in order. These are manual choices in the launcher, so existing profiles stay under your control.
+
+| Tab | Settings |
+| --- | --- |
+| **PICTURE** | **Console** → Xbox Series X · **Output** → 1440 · **Upscaler** → DLAA · **Sharpen** → Off · **Frame rate** → 60 fps · **Motion blur** → On |
+| **FRAMES** | **Frame generation** → Off · **Reflex 2 Frame Warp** → Off · **Reflex** → Off · **Performance panel** → On |
+| **LIGHT** | **Ray tracing** → Hardware · **DLSS Ray Reconstruction** → Off |
+| **DLSS 5** | **DLSS 5** → Off. Skip this step if the add-on is unavailable. |
+| **DETAIL** | **Texture detail** → Full |
+| **SCREEN** | **Display mode** → Borderless window |
+| **ENGINE** | **Async compute** → On · **RAM cache** → On · **Targeted GPU barriers** → On |
+
+Choose **1440** in Output. **1080 to 1440** uses a smaller input image. The **60 fps** setting is a ceiling, and the **Frame generator** selection has no effect while generation is off. If Frame Warp is grayed out with Reflex off, it is inactive. Leave the other options unchanged.
+
+### 3. Start the game and check the result
+
+1. Return to **HOME**. Check for **Series X**, **DLSS DLAA**, **1440**, **FG OFF** and **HW RT**. Press **Play** and let shader preparation finish. A new driver or engine build can require another warm-up.
+2. Enter gameplay and press **F9** to show the performance panel if it is hidden. **Last upscale** should show **2560 × 1440 → 2560 × 1440**. A smaller first number means the scene is being enlarged.
+3. Travel the same stretch twice. Compare **Native FPS** and the frame-time graph on the second pass. A 30 FPS frame takes about **33.3 ms**. Check how often the graph crosses that line and whether the **50 ms+** counter rises during play. Loading can leave spikes on the graph.
+
+**What to expect.** On an RTX 5070 Ti with 32 GB of system RAM, two short warm runs on the same shoreline route averaged **33.97 and 36.39 native FPS**. The slowest five-second interval averaged **31.53 FPS**. Neither run had a frame over 50 ms during the measured gameplay intervals. Loading, other scenes and other PCs can behave differently.
+
+### 4. Adjust for your PC or switch back
+
+- **Need more GPU headroom?** Keep Output at 1440 and switch Upscaler to **Quality**. This renders fewer pixels and can soften distant detail. For Intel XeSS, extract the [optional XeSS ZIP](https://github.com/bloodninjafox/K9Launcher/releases/download/build-e708c46a/K9Launcher-e708c46a-XeSS.zip) into the same parent directory, merge the matching folders and check for `libxess.dll` beside `darner.exe`. Reopen K9Launcher.
+- **Controls feel delayed?** Try **Reflex On** or **Boost** and compare the same route. The recommended Off setting favors frame pacing on the tested PC.
+- **Textures flash or objects disappear?** Turn **ENGINE → Targeted GPU barriers** off, restart and compare the same view. This option is experimental.
+- **Going back to your previous setup?** Restore the values from your screenshots. Enable Reflex before Frame Warp if you use it. Set frame generation last. Reopen the game after changes. **Restore Defaults** resets other preferences too.
+
+For optional graphics features, see [Included and optional components](#included-and-optional-components). For startup problems, see [Settings and troubleshooting](#settings-and-troubleshooting).
 
 ## What changed in e708c46a
 
@@ -30,10 +65,6 @@ K9Launcher runs an Xbox Series title on Windows through a DirectX 12 compatibili
 | F9 performance panel | Check native FPS, frame times, GPU waits, VRAM budget and total system RAM use. The panel prepares its text and samples Windows counters in the background. |
 | Shader storage | The launcher automatically uses the included Goose memory helper to reuse temporary space when restoring compressed shader code. |
 | Frame generation | **FRAMES → Frame generator** now offers **Apex ANR (beta)** for a separate Apex installation. Regular DLSS and FSR choices remain available. |
-
-### Native 1440p
-
-With the Series X profile, select **2560 × 1440** in **PICTURE** and set **Upscaler** to **Off**. In **FRAMES**, turn frame generation **Off**. Choose the display mode in **SCREEN** and press **Play**. The **F9** panel reports the rate of frames rendered by the game. At 30 FPS, each frame has about 33.3 ms. Watch for spikes while moving through a scene, even if the average looks good.
 
 ## Choosing a graphics setup
 

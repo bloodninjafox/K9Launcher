@@ -1,9 +1,10 @@
 # K9Launcher changelog
 
-Build IDs match the first eight characters of @darner.exe@’s SHA-256 hash. Older notes describe the controls and requirements of their own builds.
+Build IDs match the first eight characters of `darner.exe`’s SHA-256 hash. Older notes describe the controls and requirements of their own builds.
 
 ## [e708c46a](releases/e708c46a.md) · December 16, 2026
 
+- Add the [native 1440p setup guide](README.md#setup-guide) for existing and new installations. It covers DLAA, frame pacing, F9 checks and how to restore previous settings.
 - Composite the 4K interface into a 1440p output on supported display paths.
 - Show native FPS, frame pacing, system RAM and GPU memory in the redesigned F9 panel.
 - Reuse memory for shader decompression and reduce pressure during resource transfers.
