@@ -1028,17 +1028,33 @@ fn keep(c: &Choices) -> Result<()> {
     Ok(())
 }
 
+fn new_profile(local: &Path, title: Option<&Path>, addon: Option<&Path>) -> bool {
+    title.is_none()
+        && addon.is_none_or(|p| matches!(p.try_exists(), Ok(false)))
+        && ["revictory/launcher.txt", "revictory/overlay.txt", "leila-engine/leila-settings.txt"]
+            .iter()
+            .all(|file| matches!(local.join(file).try_exists(), Ok(false)))
+}
+
 /// What was kept. A game in this folder wins. Otherwise a saved game is
 /// used, and if that file is gone the game is taken from the folder above
 /// or from a Game folder.
 fn kept() -> Choices {
-    let mut c = Choices::read(&read("launcher.txt"), &read("overlay.txt"));
+    let title = choices::title_settings_ini();
+    let addon = choices::dlss5_addon_ini();
+    let fresh = std::env::var_os("LOCALAPPDATA")
+        .is_some_and(|dir| new_profile(Path::new(&dir), title.as_deref(), addon.as_deref()));
+    let mut c = if fresh {
+        Choices::native_1440()
+    } else {
+        Choices::read(&read("launcher.txt"), &read("overlay.txt"))
+    };
     // What the add-on's in-game panel saved wins over the launcher's copy.
-    if let Some(text) = choices::dlss5_addon_ini().and_then(|ini| std::fs::read_to_string(ini).ok()) {
+    if let Some(text) = addon.and_then(|ini| std::fs::read_to_string(ini).ok()) {
         c.take_dlss5_addon(&text);
     }
     // So does what the engine's F10 menu saved of the game's own settings.
-    if let Some(text) = choices::title_settings_ini().and_then(|ini| std::fs::read_to_string(ini).ok()) {
+    if let Some(text) = title.and_then(|ini| std::fs::read_to_string(ini).ok()) {
         c.take_title_settings(&text);
     }
     let dir = here();
@@ -1103,6 +1119,23 @@ mod prep_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_run_requires_all_profile_files_to_be_absent() {
+        let dir = std::env::temp_dir().join(format!("k9-profile-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let addon = dir.join("ReShade.ini");
+        assert!(new_profile(&dir, None, Some(&addon)));
+        assert!(!new_profile(&dir, Some(Path::new("settings.ini")), None));
+        for file in ["revictory/launcher.txt", "revictory/overlay.txt", "leila-engine/leila-settings.txt", "ReShade.ini"] {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "").unwrap();
+            assert!(!new_profile(&dir, None, Some(&addon)), "{file}");
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn missing_apex_cannot_silently_launch_a_different_generator() {

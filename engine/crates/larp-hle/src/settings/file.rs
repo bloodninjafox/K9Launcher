@@ -141,9 +141,8 @@ pub(super) fn when(when: When) -> String {
     }
 }
 
-/// The file as it is written when there is none: every option at its
-/// default, which leaves the title's own values.
-pub(super) fn default_text() -> String {
+/// Build a new file, respecting the motion blur selected before first play.
+pub(super) fn default_text(motion_blur: Option<&str>) -> String {
     let mut out = String::from(
         "; The compatibility layer's settings for this title: the title's graphics settings, which the
 ; console build has no menu for, and the layer's own options.
@@ -173,8 +172,25 @@ pub(super) fn default_text() -> String {
                 tail.push_str(&format!(" {var} wins over it."));
             }
             out.push_str(&format!("; {tail}\n"));
-            out.push_str(&format!("{} = default\n", s.key));
+            let value = match (s.key, motion_blur) {
+                ("motion_blur", Some(v @ ("on" | "off"))) => v,
+                _ => "default",
+            };
+            out.push_str(&format!("{} = {value}\n", s.key));
         }
     }
     out
+}
+
+#[test]
+fn initial_blur_only_changes_the_motion_blur_row() {
+    let original = default_text(None);
+    assert!(original.contains("\nmotion_blur = default\n"));
+    for value in ["on", "off"] {
+        assert_eq!(
+            default_text(Some(value)),
+            original.replace("\nmotion_blur = default\n", &format!("\nmotion_blur = {value}\n"))
+        );
+    }
+    assert_eq!(default_text(Some("on\ngamma = 12")), original);
 }

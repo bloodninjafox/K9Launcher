@@ -2,6 +2,12 @@
 
 Build IDs match the first eight characters of `darner.exe`’s SHA-256 hash. Older notes describe the controls and requirements of their own builds.
 
+## [6b928226](releases/6b928226.md) · December 16, 2026
+
+- Start new profiles at native 1440p with DLAA, hardware ray tracing and full texture detail. Frame generation, Reflex, Frame Warp, Ray Reconstruction and the optional neural pass start off.
+- Enable the F9 panel, borderless mode, async compute, the RAM cache and targeted GPU barriers on first launch.
+- Carry the selected motion blur setting into the first game session. Existing profiles continue to use saved settings. See the [setup guide](README.md#setup-guide) to apply the same choices manually.
+
 ## [e708c46a](releases/e708c46a.md) · December 16, 2026
 
 - Add the [native 1440p setup guide](README.md#setup-guide) for existing and new installations. It covers DLAA, frame pacing, F9 checks and how to restore previous settings.

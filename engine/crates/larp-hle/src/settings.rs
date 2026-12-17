@@ -262,7 +262,9 @@ pub fn load(path: PathBuf) {
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let text = file::default_text();
+            // On first play the launcher has no title file to edit yet.
+            let blur = std::env::var("K9_INITIAL_MOTION_BLUR").ok();
+            let text = file::default_text(blur.as_deref());
             match save(&path, &text) {
                 Ok(()) => println!(
                     "settings       {} written with its defaults",

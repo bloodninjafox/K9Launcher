@@ -551,6 +551,18 @@ fn beside_launcher(name: &str) -> Option<std::path::PathBuf> {
 }
 
 impl Choices {
+    /// Saved profiles omit switches at their quiet value. Only a new profile
+    /// should inherit these settings, never a missing key in an existing one.
+    pub(super) fn native_1440() -> Self {
+        Self::read(
+            "res=1440\nfps=60\nseries_s=0\nray_tracing=1\n\
+             LARP_REFLEX=off\nLARP_PERF_OVERLAY=1\nLARP_TITLE_MOTION_BLUR=on\n\
+             LARP_WINDOW_MODE=borderless\nLARP_SUBRENDER_WORKERS=5\n\
+             LARP_DSTORAGE_RAM_CACHE_MIB=auto\nLARP_TARGETED_BARRIERS=1\n",
+            "dlss_enabled=1\ndlss_mode=dlaa\ndlss_framegen=0\n",
+        )
+    }
+
     pub(super) fn read(own: &str, menu: &str) -> Choices {
         let (own, menu) = (lines(own), lines(menu));
         let mut c = Choices::default();
@@ -927,6 +939,7 @@ impl Choices {
         }
         env.insert("LARP_SHARPENING".into(), self.streamer_sharpen());
         env.insert("LARP_REFLEX".into(), self.tune_value("LARP_REFLEX").into());
+        env.insert("K9_INITIAL_MOTION_BLUR".into(), self.tune_raw("LARP_TITLE_MOTION_BLUR").into());
         for key in STREAMER_ONLY {
             if key == "LARP_RR" && !self.ray_reconstruction_available() {
                 continue;
@@ -1635,6 +1648,49 @@ fsr_profile=off
         let bare = extra("POOL_SMALL=0; BVH_BUILDER=1");
         assert_eq!(bare.get("LEILA_POOL_SMALL").map(String::as_str), Some("0"));
         assert!(!bare.contains_key("LEILA_BVH_BUILDER"));
+    }
+
+    #[test]
+    fn native_profile_round_trips_and_drives_the_engine() {
+        let c = Choices::native_1440();
+        assert_eq!(c, Choices::read(&c.own(), &c.menu("")));
+        assert!(!c.series_s && c.ray_tracing && !c.apex_active());
+        let env = c.streamer_env();
+        for (key, expected) in [
+            ("LARP_RESOLUTION", "2560x1440"),
+            ("LARP_UPSCALER", "dlss"),
+            ("LARP_UPSCALER_SCALE", "1"),
+            ("LARP_FRAME_RATE", "60"),
+            ("LARP_FRAME_GENERATION", "off"),
+            ("LARP_REFLEX", "off"),
+            ("LARP_DLSS5", "off"),
+            ("LARP_SHARPENING", "off"),
+            ("LARP_TEXTURE_DETAIL", "full"),
+            ("LARP_SUBRENDER_WORKERS", "5"),
+            ("LARP_WINDOW_MODE", "borderless"),
+            ("LARP_PERF_OVERLAY", "1"),
+            ("LARP_TARGETED_BARRIERS", "1"),
+            ("K9_INITIAL_MOTION_BLUR", "on"),
+        ] {
+            assert_eq!(env[key], expected, "{key}");
+        }
+        if std::env::var_os("LARP_DSTORAGE_RAM_CACHE_MIB").is_none() {
+            assert_eq!(env["LARP_DSTORAGE_RAM_CACHE_MIB"], "768");
+        }
+        assert!(!env.contains_key("LARP_RR") && !env.contains_key("LARP_FRAME_WARP"));
+    }
+
+    #[test]
+    fn sparse_existing_profile_stays_opted_out() {
+        let c = Choices::read("res=4k\nfps=40\nLARP_REFLEX=boost\n", "dlss_mode=quality\ndlss_framegen=2\n");
+        assert_eq!(c, Choices::read(&c.own(), &c.menu("")));
+        assert_eq!(c.res_key(), "4k");
+        assert_eq!(c.dlss_mode(), "quality");
+        assert_eq!(c.framegen_times(), 2);
+        assert_eq!(c.tune_raw("LARP_REFLEX"), "boost");
+        for key in ["LARP_DSTORAGE_RAM_CACHE_MIB", "LARP_TARGETED_BARRIERS", "LARP_PERF_OVERLAY"] {
+            assert_eq!(c.tune_raw(key), "", "{key}");
+        }
     }
 
     #[test]
