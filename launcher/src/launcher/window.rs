@@ -146,7 +146,7 @@ impl Tab {
             Tab::Memory => if streamer_ui() { "DETAIL" } else { "MEMORY" },
             Tab::Frames => "FRAME GENERATION",
             Tab::Display => "DISPLAY",
-            Tab::Stats => "STATS PANEL",
+            Tab::Stats => if streamer_ui() { "VIDEO MEMORY" } else { "STATS PANEL" },
             Tab::Controls => "CONTROLS",
             Tab::Engine => "ENGINE",
             Tab::Game => "GAME",
@@ -248,14 +248,14 @@ const fn tab_btn(what: What, label: &'static str, help: &'static str, x: i32, w:
 const TAB_X: i32 = 248;
 const TAB_GAP: i32 = 6;
 
-const WIDGETS: [Widget; 145] = [
+const WIDGETS: [Widget; 154] = [
     tab_btn(What::TabHome, "HOME", "Launcher home screen.", TAB_X, 56),
     tab_btn(What::TabPicture, "PICTURE", "Resolution, DLSS, sharpen, and frame rate.", 310, 74),
     tab_btn(What::TabDlss5, "DLSS 5", "NVIDIA DLSS 5 neural rendering: on or off, and its look.", 390, 60),
     tab_btn(What::TabLight, "LIGHT", "Ray tracing and light estimates.", 456, 56),
     tab_btn(What::TabMemory, "MEMORY", "Textures and video memory.", 518, 70),
     tab_btn(What::TabFrames, "FRAMES", "Frame generation.", 594, 66),
-    tab_btn(What::TabDisplay, "SCREEN", "Windowed, borderless window, and fullscreen display modes.", 666, 66),
+    tab_btn(What::TabDisplay, "SCREEN", "Display mode and VSync.", 666, 66),
     tab_btn(What::TabStats, "STATS", "The stats panel.", 738, 56),
     tab_btn(What::TabControls, "CONTROLS", "Mouse, keyboard, and controller prompts.", 800, 84),
     tab_btn(What::TabEngine, "ENGINE", "NVIDIA locks and the advanced switches.", 890, 66),
@@ -282,7 +282,6 @@ const WIDGETS: [Widget; 145] = [
     tune(80, Tab::Picture, row_y(10)),
     tune(82, Tab::Picture, row_y(10)),
     tune(83, Tab::Picture, row_y(10)),
-    tune(84, Tab::Picture, row_y(10)),
     row(What::RayTracing, Tab::Light, Kind::Step, "Ray tracing", row_y(0), "Traced light, shadows, and reflections. Hardware uses the graphics card and is the normal choice, with clearer glass. Software aims at the same look and is very slow. Off uses simpler light instead."),
     tune(108, Tab::Light, row_y(1)),
     tune(5, Tab::Light, row_y(1)),
@@ -342,6 +341,9 @@ const WIDGETS: [Widget; 145] = [
     tune(24, Tab::Display, row_y(2)),
     tune(25, Tab::Display, row_y(3)),
     tune(106, Tab::Display, row_y(4)),
+    tune(110, Tab::Display, row_y(5)),
+    tune(84, Tab::Display, row_y(6)),
+    tune(117, Tab::Display, row_y(7)),
     tune(26, Tab::Stats, row_y(0)),
     tune(27, Tab::Stats, row_y(1)),
     tune(28, Tab::Stats, row_y(2)),
@@ -353,6 +355,12 @@ const WIDGETS: [Widget; 145] = [
     tune(34, Tab::Stats, row_y(8)),
     tune(35, Tab::Stats, row_y(9)),
     tune(36, Tab::Stats, row_y(10)),
+    tune(111, Tab::Stats, row_y(0)),
+    tune(112, Tab::Stats, row_y(1)),
+    tune(113, Tab::Stats, row_y(2)),
+    tune(114, Tab::Stats, row_y(3)),
+    tune(115, Tab::Stats, row_y(4)),
+    tune(116, Tab::Stats, row_y(5)),
     tune(37, Tab::Controls, row_y(0)),
     row(What::Mnk, Tab::Controls, Kind::Switch, "Mouse and keyboard", row_y(1), "Play with a mouse and keyboard, and show keyboard prompts. Off is a controller only, with controller prompts."),
     row(What::Capture, Tab::Controls, Kind::Switch, "Mouse capture", row_y(2), "Click the game picture to hide the pointer. The camera turns only while you move the mouse, and that click does not act in the game. The pointer stays captured in the game's menus too. The Windows key or F11 frees it and captures it again (use F11 over Parsec); the Windows key does not open the Start menu while the game is in front. Off leaves the pointer free."),
@@ -375,6 +383,7 @@ const WIDGETS: [Widget; 145] = [
     tune(75, Tab::Engine, row_y(10)),
     tune(76, Tab::Engine, row_y(10)),
     tune(105, Tab::Engine, row_y(10)),
+    tune(118, Tab::Engine, row_y(10)),
     tune(107, Tab::Engine, row_y(10)),
     button(What::Browse, Scope::Tab(Tab::Game), "BROWSE", [572, 106, 110, 40], "Pick the game file, game_scarlett_master.exe. Play cannot start until that file is chosen."),
     row(What::SkipIntro, Tab::Game, Kind::Switch, "Skip starting intro", 168, "Skips the movie that plays when the game starts. Story scenes later in the game still play."),
@@ -466,9 +475,9 @@ fn colour(rgb: u32) -> COLORREF {
     (rgb & 0xff) << 16 | rgb & 0xff00 | rgb >> 16
 }
 
-fn first_inspectable(tab: Tab) -> Option<usize> {
+fn first_inspectable(tab: Tab, choices: &Choices) -> Option<usize> {
     WIDGETS.iter().position(|w| {
-        shown(w) && w.scope == Scope::Tab(tab) && matches!(w.kind, Kind::Step | Kind::Switch | Kind::Button)
+        visible(w, choices) && w.scope == Scope::Tab(tab) && matches!(w.kind, Kind::Step | Kind::Switch | Kind::Button)
     })
 }
 
@@ -488,22 +497,8 @@ fn streamer_ui() -> bool {
     *ONCE.get_or_init(|| super::choices::engine_is_streamer(&super::choices::engine_path()))
 }
 
-fn tab_shown(tab: Tab) -> bool {
-    if !streamer_ui() {
-        return true;
-    }
-    !matches!(tab, Tab::Stats)
-}
-
 fn step_tab(tab: Tab, forward: bool) -> Tab {
-    let mut next = if forward { tab.next() } else { tab.prev() };
-    for _ in 0..Tab::ALL.len() {
-        if tab_shown(next) {
-            return next;
-        }
-        next = if forward { next.next() } else { next.prev() };
-    }
-    tab
+    if forward { tab.next() } else { tab.prev() }
 }
 
 /// Rows this build does not apply stay off the page. Sharpen and texture
@@ -513,12 +508,29 @@ fn shown(w: &Widget) -> bool {
         return !matches!(w.what, What::Tune(i) if OPTS.get(i as usize).is_some_and(|opt| streamer_only(opt.key)));
     }
     match w.what {
-        What::TabStats | What::PoolSmall => false,
+        What::PoolSmall | What::RayTracing => false,
         What::Tune(i) => OPTS.get(i as usize).is_some_and(|opt| {
-            matches!(opt.key, "LEILA_SHARPEN" | "LEILA_TEXTURE_QUALITY" | "LARP_REFLEX")
+            matches!(opt.key, "LEILA_DLSS_PRESET" | "LEILA_SHARPEN" | "LEILA_TEXTURE_QUALITY" | "LARP_REFLEX")
                 || opt.key.starts_with("LARP_DLSS5")
                 || streamer_only(opt.key)
         }),
+        _ => true,
+    }
+}
+
+fn visible(w: &Widget, c: &Choices) -> bool {
+    if !streamer_ui() { return shown(w); }
+    if !shown(w) { return false; }
+    match w.what {
+        What::DlssFg => c.dlss != 0 && !c.xess(),
+        What::FgType => c.streamer_framegen() != "off",
+        What::Tune(i) => match OPTS[i as usize].key {
+            "LEILA_DLSS_PRESET" | "LARP_DLSS_MIP_BIAS" | "LARP_DLSS_REACTIVE" => c.dlss != 0 && !c.xess(),
+            "LARP_RR" => c.ray_reconstruction_available(),
+            "LARP_FRAME_WARP" => c.frame_warp_requirement().is_none(),
+            key if key.starts_with("LARP_DLSS5_") => usable(w.what, c, false),
+            _ => true,
+        },
         _ => true,
     }
 }
@@ -534,6 +546,7 @@ fn label_of(w: &Widget) -> &'static str {
         What::Tune(i) if OPTS.get(i as usize).is_some_and(|opt| opt.key == "LEILA_SHARPEN") => "Sharpen",
         What::FgType => "Frame generator",
         What::TabMemory => "DETAIL",
+        What::TabStats => "VRAM",
         _ => w.label,
     }
 }
@@ -543,6 +556,11 @@ fn help_of(w: &Widget) -> &'static str {
         return w.help;
     }
     match w.what {
+        What::Tune(i) if OPTS[i as usize].key == "LEILA_DLSS_PRESET" => "Auto follows the DLSS mode. K is used for DLAA, Quality and Balanced, M for Performance and L for Ultra Performance. A manual choice is sent to NVIDIA at launch.",
+        What::TabStats => "Video memory budget, texture reuse and ray tracing cache.",
+        What::TabEngine => "Rendering threads, RAM, disk cache and GPU synchronization.",
+        What::TabDisplay => "Display mode, VSync, brightness and headlight shadows.",
+        What::TabMemory => "Textures, draw distance and scene detail.",
         What::Res => "How big the picture is. This monitor follows the screen this window is on and picks the largest size the game can open that fits it: 1920 by 1080 on this screen. Move the window to another screen before Play and the next game follows that screen. 1080 to 1440 and 1440 both show 2560 by 1440. 1440 to 4K draws 2560 by 1440 and DLSS enlarges it to 3840 by 2160. 4K shows 3840 by 2160.",
         What::Dlss => "Draws a smaller picture and enlarges it. Quality, Balanced, Performance, Ultra Performance, and DLAA are NVIDIA DLSS. The XeSS steps are Intel XeSS, and on an NVIDIA card they use XeSS's DP4a path. Off draws the full size. Frame generation needs a DLSS step.",
         What::DlssFg => "2x inserts one frame between rendered frames. Higher multipliers can add latency. Off displays only rendered frames and leaves the selected generator unloaded.",
@@ -561,7 +579,7 @@ fn help_of(w: &Widget) -> &'static str {
 }
 
 /// Visible rows pack to the top of the page. Buttons keep their places.
-fn rect_of(index: usize) -> [i32; 4] {
+fn rect_of(index: usize, choices: &Choices) -> [i32; 4] {
     let w = &WIDGETS[index];
     // Shown tabs close up from the strip's start when some are left out.
     if w.kind == Kind::Tab && streamer_ui() {
@@ -585,7 +603,7 @@ fn rect_of(index: usize) -> [i32; 4] {
             *i <= index
                 && other.scope == Scope::Tab(tab)
                 && matches!(other.kind, Kind::Step | Kind::Switch)
-                && shown(other)
+                && visible(other, choices)
         })
         .count();
     if n == 0 {
@@ -614,10 +632,15 @@ fn values(what: What, c: &Choices) -> (Vec<String>, usize) {
     match what {
         What::Res => fixed(&RESOLUTIONS.map(|(_, name)| name), c.res.min(RESOLUTIONS.len() - 1)),
         What::Dlss => fixed(&DLSS_LABELS, c.dlss.min(DLSS_LABELS.len() - 1)),
+        What::DlssFg if streamer_ui() && c.streamer_generator() == "fsr" => fixed(&["Off", "2x"], c.dlss_fg.min(1)),
+        What::Tune(i) if streamer_ui() && OPTS[i as usize].key == "LEILA_DLSS_PRESET" => {
+            let idx = c.tune[i as usize].saturating_sub(1);
+            fixed(&["Auto", "K", "J", "M", "L"], idx as usize)
+        }
         What::DlssFg if streamer_ui() => fixed(&["Off", "2x", "3x", "4x"], c.dlss_fg.min(3)),
         What::DlssFg => fixed(&FG_LABELS, c.dlss_fg.min(FG_LABELS.len() - 1)),
         What::FgType if streamer_ui() => fixed(&["DLSS", "FSR", "Apex ANR (beta)"], match c.fg_type {
-            2 => 1, APEX => 2, _ => 0,
+            2 | 3 => 1, APEX => 2, _ => 0,
         }),
         What::FgType => fixed(&FG_TYPE_LABELS, c.fg_type.min(FG_TYPE_LABELS.len() - 1)),
         What::Console => fixed(&["Xbox Series X", "Xbox Series S"], usize::from(c.series_s)),
@@ -654,11 +677,14 @@ fn choose(what: What, at: usize, c: &mut Choices) {
         What::Res => c.res = at.min(RESOLUTIONS.len() - 1),
         What::Dlss => {
             c.dlss = at.min(DLSS_LABELS.len() - 1);
-            if c.dlss == 0 {
+            if c.dlss == 0 && !streamer_ui() {
                 c.dlss_fg = 0;
             }
         }
-        What::DlssFg if streamer_ui() => c.dlss_fg = at.min(3),
+        What::Tune(i) if streamer_ui() && OPTS[i as usize].key == "LEILA_DLSS_PRESET" => {
+            c.tune[i as usize] = if at == 0 { 0 } else { (at + 1).min(5) as u8 };
+        }
+        What::DlssFg if streamer_ui() => c.dlss_fg = at.min(if c.streamer_generator() == "fsr" { 1 } else { 3 }),
         What::DlssFg => c.dlss_fg = at.min(FG_LABELS.len() - 1),
         What::FgType if streamer_ui() => c.fg_type = match at { 1 => 2, 2 => APEX, _ => 1 },
         What::FgType => c.fg_type = at.min(FG_TYPE_LABELS.len() - 1),
@@ -775,11 +801,13 @@ fn short_profile_summary(c: &Choices) -> String {
         let label = DLSS_LABELS.get(c.dlss).copied().unwrap_or("DLSS");
         parts.push(format!("DLSS {}", label.to_ascii_uppercase()));
         parts.push(res.to_ascii_uppercase());
-        let fg = FG_LABELS.get(c.dlss_fg).copied().unwrap_or("Off");
+        let fg = if streamer_ui() { c.streamer_framegen() } else { FG_LABELS.get(c.dlss_fg).copied().unwrap_or("Off") };
         parts.push(if c.apex_active() {
             format!("APEX {}", fg.to_ascii_uppercase())
         } else if c.dlss_fg == 0 {
             "FG OFF".into()
+        } else if streamer_ui() && c.streamer_generator() == "fsr" {
+            "FSR 2X".into()
         } else {
             format!("FG {}", fg.to_ascii_uppercase())
         });
@@ -1108,7 +1136,7 @@ fn draw_top_bar(c: &Canvas, s: &State, a: &Assets) {
         let hot = s.hot == Some(n);
         match w.kind {
             Kind::Tab => {
-                let at = rect_of(n);
+                let at = rect_of(n, &s.choices);
                 let selected = tab_of(w.what) == Some(s.tab);
                 if selected {
                     c.round_argb(at, 2, 0xffffffff);
@@ -1256,6 +1284,22 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
         What::DlssFg if s.choices.dlss == 0 => {
             meta.push(("Needs", "Turn NVIDIA DLSS on first".into(), AMBER));
         }
+        What::Tune(i) if streamer_ui() && OPTS[i as usize].key == "LEILA_DLSS_PRESET" => {
+            meta.push(("Requested model", s.choices.streamer_preset().into(), TEAL));
+        }
+        What::DlssFg | What::FgType if streamer_ui() => {
+            let c = &s.choices;
+            let mode = c.streamer_framegen();
+            let name = if c.apex_active() { "Apex" } else if c.streamer_generator() == "fsr" { "FSR" } else { "DLSS" };
+            let request = if mode == "off" { "Off".into() } else { format!("{name} {mode}") };
+            meta.push(("Next launch", request, TEAL));
+        }
+        What::Cap if streamer_ui() => {
+            if let std::result::Result::Ok(fps) = s.choices.fps.parse::<u32>() && (1..1000).contains(&fps) {
+                meta.push(("Frame budget", format!("{:.2} ms", 1000.0 / f64::from(fps)), TEAL));
+            }
+            meta.push(("Frame generation", s.choices.streamer_framegen().into(), SUBTEXT));
+        }
         What::Cap => {
             meta.push(("60", "Matches the game's own speed".into(), TEAL));
             meta.push(("Uncapped", "Opening may change screen speed".into(), AMBER));
@@ -1341,19 +1385,19 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
     // Determine which widget is highlighted (hovered tab widget, else remembered selection).
     let active_idx = s
         .hot
-        .filter(|&i| WIDGETS[i].scope == Scope::Tab(s.tab))
-        .or_else(|| s.selected.filter(|&i| WIDGETS[i].scope == Scope::Tab(s.tab)))
-        .or_else(|| first_inspectable(s.tab));
+        .filter(|&i| WIDGETS[i].scope == Scope::Tab(s.tab) && visible(&WIDGETS[i], &s.choices))
+        .or_else(|| s.selected.filter(|&i| WIDGETS[i].scope == Scope::Tab(s.tab) && visible(&WIDGETS[i], &s.choices)))
+        .or_else(|| first_inspectable(s.tab, &s.choices));
 
     let has_progress = s.progress.is_some();
     for (n, w) in WIDGETS.iter().enumerate() {
-        if w.scope != Scope::Tab(s.tab) || !shown(w) {
+        if w.scope != Scope::Tab(s.tab) || !visible(w, &s.choices) {
             continue;
         }
         let on = usable(w.what, &s.choices, has_progress);
         let highlighted = active_idx == Some(n);
         let hot = on && s.hot == Some(n);
-        let at = rect_of(n);
+        let at = rect_of(n, &s.choices);
         let [x, y, wide, h] = at;
 
         match w.kind {
@@ -1556,7 +1600,7 @@ fn draw_bottom_bar(c: &Canvas, s: &State) {
                 .hot
                 .map(|idx| &WIDGETS[idx])
                 .filter(|w| w.what != What::StatusArea && (w.scope == Scope::Global || s.tab == Tab::Home))
-                .map(|w| w.help);
+                .map(help_of);
 
             let (detail, detail_col): (String, u32) = if let Some(help) = hovered_help {
                 (help.to_owned(), DIM)
@@ -1713,7 +1757,7 @@ fn switch_tab(window: HWND, tab: Tab) {
         }
         s.tab = tab;
         s.hot = None;
-        s.selected = first_inspectable(tab);
+        s.selected = first_inspectable(tab, &s.choices);
         true
     })
     .unwrap_or(false);
@@ -1889,12 +1933,12 @@ fn browse(window: HWND) {
 }
 
 /// The visible widget at `(x, y)` (96-DPI logical coordinates) for `tab`.
-fn under(tab: Tab, x: i32, y: i32) -> Option<usize> {
+fn under(tab: Tab, x: i32, y: i32, choices: &Choices) -> Option<usize> {
     WIDGETS.iter().enumerate().position(|(n, w)| {
-        if !shown(w) || !(w.scope == Scope::Global || w.scope == Scope::Tab(tab)) {
+        if !visible(w, choices) || !(w.scope == Scope::Global || w.scope == Scope::Tab(tab)) {
             return false;
         }
-        let at = rect_of(n);
+        let at = rect_of(n, choices);
         (at[0]..at[0] + at[2]).contains(&x) && (at[1]..at[1] + at[3]).contains(&y)
     })
 }
@@ -1948,8 +1992,8 @@ fn pressed(window: HWND, n: usize, x: i32, back: bool) {
             return;
         }
         Kind::Step => {
-            // Clicking the left arrow (`‹`) steps back; clicking the right arrow (`›`) or value steps forward.
-            let at = rect_of(n);
+            // Clicking the left arrow (`Ã¢â‚¬Â¹`) steps back; clicking the right arrow (`Ã¢â‚¬Âº`) or value steps forward.
+            let at = w.at;
             let left_arrow = x >= at[0] + at[2] - 50 && x < at[0] + at[2] - 26;
             let back = back || left_arrow;
             with(|s| {
@@ -2043,7 +2087,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
         WM_ERASEBKGND => 1,
         WM_MOUSEMOVE => {
             let (x, y) = place();
-            let now = with(|s| under(s.tab, x, y)).flatten();
+            let now = with(|s| under(s.tab, x, y, &s.choices)).flatten();
             let changed = with(|s| {
                 let prev = std::mem::replace(&mut s.hot, now);
                 if let Some(i) = now
@@ -2077,7 +2121,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             let (x, y) = place();
             // SAFETY: our window.
             unsafe { SetFocus(window) };
-            let hit = with(|s| under(s.tab, x, y)).flatten();
+            let hit = with(|s| under(s.tab, x, y, &s.choices)).flatten();
             if let Some(n) = hit {
                 let back = message == WM_RBUTTONDOWN;
                 if !back || WIDGETS[n].kind == Kind::Step {
@@ -2106,7 +2150,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 let dpi = DPI.load(Ordering::Relaxed) as i32;
                 let (cx, cy) = (at.x * 96 / dpi, at.y * 96 / dpi);
                 with(|s| {
-                    under(s.tab, cx, cy).is_some_and(|n| {
+                    under(s.tab, cx, cy, &s.choices).is_some_and(|n| {
                         let w = &WIDGETS[n];
                         if w.what == What::StatusArea && s.progress.is_some() {
                             return false;
@@ -2615,9 +2659,80 @@ mod tests {
                         || b.at[1] + b.at[3] <= y;
                     assert!(apart, "{tab:?}: {:?} and {:?}", a.what, b.what);
                 }
-                assert_eq!(under(tab, x + w / 2, y + h / 2), Some(n), "{tab:?} {:?}", a.what);
+                assert_eq!(under(tab, x + w / 2, y + h / 2, &Choices::default()), Some(n), "{tab:?} {:?}", a.what);
             }
         }
+    }
+
+    #[test]
+    fn every_visible_setting_fits_and_receives_its_own_click() {
+        STREAMER_TEST.set(true);
+        for dlss in [0, 1, 5, 6] {
+            for dlss_fg in [0, 1, 3] {
+                let mut c = Choices { dlss, dlss_fg, ..Choices::default() };
+                c.tune[super::super::choices::opt_at("LARP_DLSS5")] = 1;
+                c.tune[super::super::choices::opt_at("LARP_DLSS5_FACES")] = 1;
+                for tab in Tab::ALL {
+                    for (i, w) in WIDGETS.iter().enumerate() {
+                        if w.scope != Scope::Tab(tab) || !matches!(w.kind, Kind::Switch | Kind::Step) || !visible(w, &c) {
+                            continue;
+                        }
+                        let [x, y, width, height] = rect_of(i, &c);
+                        assert!(y + height <= BOTTOM_Y, "{}", w.label);
+                        assert_eq!(under(tab, x + width - 18, y + height / 2, &c), Some(i), "{}", w.label);
+                    }
+                }
+            }
+        }
+        STREAMER_TEST.set(false);
+    }
+
+    #[test]
+    fn mode_dependent_settings_use_only_supported_values() {
+        STREAMER_TEST.set(true);
+        let mut c = Choices::read("fg_type=dlss", "dlss_mode=quality\ndlss_framegen=4");
+        let model = What::Tune(super::super::choices::opt_at("LEILA_DLSS_PRESET") as u8);
+        let row = WIDGETS.iter().find(|w| w.what == model).unwrap();
+        let generator = WIDGETS.iter().find(|w| w.what == What::FgType).unwrap();
+        for (at, expected) in ["K", "K", "J", "M", "L"].into_iter().enumerate() {
+            choose(model, at, &mut c);
+            assert_eq!(values(model, &c).1, at);
+            assert_eq!(c.streamer_env()["LARP_DLSS_PRESET"], expected);
+        }
+        choose(What::FgType, 1, &mut c);
+        assert_eq!(values(What::DlssFg, &c).0, ["Off", "2x"]);
+        assert_eq!(c.streamer_env()["LARP_FRAME_GENERATION"], "2x");
+        choose(What::FgType, 0, &mut c);
+        assert_eq!(c.streamer_framegen(), "4x");
+        for step in [0, 6] {
+            choose(What::Dlss, step, &mut c);
+            assert!(!visible(row, &c) && !visible(generator, &c));
+            assert!(!c.streamer_env().contains_key("LARP_DLSS_PRESET"));
+        }
+        choose(What::Dlss, 1, &mut c);
+        assert!(visible(row, &c) && visible(generator, &c));
+        assert_eq!(c.streamer_preset(), "L");
+        choose(What::DlssFg, 0, &mut c);
+        assert!(!visible(generator, &c));
+        STREAMER_TEST.set(false);
+    }
+
+    #[test]
+    fn video_memory_tab_reaches_only_the_current_engines_controls() {
+        STREAMER_TEST.set(true);
+        assert_eq!(step_tab(Tab::Display, true), Tab::Stats);
+        let mut rows = 0;
+        for (i, w) in WIDGETS.iter().enumerate() {
+            if w.scope != Scope::Tab(Tab::Stats) || !shown(w) {
+                continue;
+            }
+            let [x, y, width, height] = rect_of(i, &Choices::default());
+            assert_eq!(y, row_y(rows));
+            assert_eq!(under(Tab::Stats, x + width - 30, y + height / 2, &Choices::default()), Some(i));
+            rows += 1;
+        }
+        STREAMER_TEST.set(false);
+        assert_eq!(rows, 6);
     }
 
     #[test]
@@ -2628,11 +2743,11 @@ mod tests {
         assert!(!shown(w));
         STREAMER_TEST.set(true);
         assert!(shown(w));
-        let [x, y, width, height] = rect_of(i);
-        assert_eq!(under(Tab::Frames, x + width - 30, y + height / 2), Some(i));
         let mut c = Choices::default();
-        assert!(!usable(w.what, &c, false));
+        assert!(!visible(w, &c));
         choose(What::DlssFg, 0, &mut c);
+        let [x, y, width, height] = rect_of(i, &c);
+        assert_eq!(under(Tab::Frames, x + width - 30, y + height / 2, &c), Some(i));
         assert!(usable(w.what, &c, false));
         toggle(w.what, &mut c);
         assert_eq!(c.streamer_env()["LARP_FRAME_WARP"], "1");
@@ -2652,9 +2767,9 @@ mod tests {
             if w.scope != Scope::Tab(Tab::Light) || !shown(w) {
                 continue;
             }
-            let [x, y, width, height] = rect_of(index);
+            let [x, y, width, height] = rect_of(index, &Choices::default());
             assert!(y >= bottom && y + height <= BOTTOM_Y, "{}", w.label);
-            assert_eq!(under(Tab::Light, x + width - 30, y + height / 2), Some(index));
+            assert_eq!(under(Tab::Light, x + width - 30, y + height / 2, &Choices::default()), Some(index));
             bottom = y + height;
         }
         let w = &WIDGETS[rr];
@@ -2747,7 +2862,7 @@ mod tests {
                 selected: if tab == Tab::Light {
                     WIDGETS.iter().position(|w| w.label == "DLSS Ray Reconstruction")
                 } else {
-                    first_inspectable(tab)
+                    first_inspectable(tab, &sample)
                 },
                 status: "Ready.".into(),
                 cache: CacheHealth::Warm(crate::launcher::CacheCounts {
@@ -2813,7 +2928,7 @@ mod tests {
                 choices: sample.clone(),
                 tab: Tab::Game,
                 hot: None,
-                selected: first_inspectable(Tab::Game),
+                selected: first_inspectable(Tab::Game, &sample),
                 status: "Ready.".into(),
                 cache: CacheHealth::Cold,
                 progress: None,

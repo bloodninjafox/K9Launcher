@@ -4,6 +4,23 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// The index is a float offset, not a vector offset. Index 54 in the
+/// crash dump places the read eight bytes past a 16-byte boundary.
+pub fn packed_vector_load(hash: &str, base: usize) {
+    let Some(rva) = larp_game::hooks::hooks(hash).and_then(|h| h.packed_vector_load) else {
+        return;
+    };
+    // vmovdqa -> vmovdqu xmm0,[r12+r8*4]. Same 16 bytes at any alignment.
+    let old = [0xc4, 0x81, 0x79, 0x6f, 0x04, 0x84];
+    let new = [0xc4, 0x81, 0x7a, 0x6f, 0x04, 0x84];
+    // SAFETY: the table identifies this image by hash, patch verifies the
+    // whole instruction, and title threads have not started.
+    match unsafe { larp_loader::patch(base + rva, &old, &new) } {
+        Ok(()) => tracing::info!("packed vector load at title+{rva:#x} accepts unaligned data"),
+        Err(e) => tracing::warn!("packed vector load at title+{rva:#x} unchanged: {e}"),
+    }
+}
+
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have
 /// them for (`larp_game::hooks::Hooks::constant_alignments`): a table's

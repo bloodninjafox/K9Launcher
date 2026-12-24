@@ -58,12 +58,12 @@ unsafe extern "C" {
         saved: *mut u64,
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
-    fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_pool_block_count(heaps: *mut c_void) -> u64;
 }
 
-/// The size of a heap of the pools': textures of up to this are cut from
-/// such heaps (the allocator's own default size for its heaps).
-pub(crate) const BLOCK: u64 = 64 << 20;
+/// Smaller heaps can be returned sooner after a burst of texture uploads.
+/// Larger textures retain their dedicated allocation path.
+pub(crate) const BLOCK: u64 = 32 << 20;
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
@@ -181,11 +181,37 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
 /// the first texture. A pass over the heaps: for a line, not a frame.
 pub(crate) fn blocks() -> Option<[u64; 3]> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
-    let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
-    // SAFETY: the allocator is live for the run; the out pointers are ours.
-    unsafe {
-        larp_d3d12ma_blocks(allocator.0, &mut count, &mut pooled);
-        larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
-    }
-    Some([count, pooled, all])
+    // SAFETY: the allocator and its fixed-size pools live for the run.
+    let count = unsafe { larp_d3d12ma_pool_block_count(allocator.0) };
+    let [all, _] = bytes()?;
+    Some([count, count * BLOCK, all])
+}
+
+#[test]
+#[ignore = "requires a D3D12 device and an isolated allocator"]
+fn pooled_and_dedicated_texture_accounting() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    let host = crate::host::host().unwrap();
+    let make = |edge: u32| {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(edge),
+            Height: edge,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        texture(host, &desc, D3D12_RESOURCE_STATE_COMMON).unwrap()
+    };
+    let _pooled = make(512);
+    assert_eq!(blocks(), Some([1, BLOCK, BLOCK]));
+    let dedicated = make(4096);
+    let [count, pooled, all] = blocks().unwrap();
+    assert_eq!((count, pooled), (1, BLOCK));
+    assert!(all >= BLOCK + (64 << 20));
+    drop(dedicated);
+    assert_eq!(blocks(), Some([1, BLOCK, BLOCK]));
 }

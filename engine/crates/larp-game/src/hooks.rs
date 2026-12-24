@@ -1242,6 +1242,8 @@ pub struct Hooks {
     /// earlier is followed by a new one. With 100h the constants lie on
     /// 256 bytes, which a constant buffer view on the PC must.
     pub constant_alignments: &'static [usize],
+    /// Packed float4 load indexed in units of one float.
+    pub packed_vector_load: Option<usize>,
     /// The title's paused state ([`Pause`]).
     pub pause: Option<Pause>,
 }
@@ -1263,6 +1265,7 @@ pub struct Pause {
 const HOOKS: &[Hooks] = &[Hooks {
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
     constant_alignments: &[0x4D9_F530, 0x4EE_CCD0, 0x3_78DD, 0x4_C11D, 0x248_D6ED, 0x248_D79D],
+    packed_vector_load: Some(0x54F_9D78),
     pause: Some(Pause {
         flags: &[(0x984_8C01, "frontend"), (0xABB_E2E0, "user pause"), (0xABB_E2E1, "menu pause"), (0x744_6278, "system pause")],
     }),

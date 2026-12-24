@@ -79,9 +79,7 @@ pub(crate) struct Shadow {
     /// GPU wrote differs. Room for the whole copy; only those ranges' bytes
     /// are set (and read).
     before: Mutex<Option<Vec<u8>>>,
-    /// When the copy was last asked for (`crate::host::moment`): a window
-    /// outside buffers nothing asked for in a while, and nothing holds, is
-    /// let go ([`let_go_idle`]).
+    /// Last use of a loose window or reclaimable upload ([`let_go_idle`]).
     used: AtomicU64,
     /// The lowest and highest title address asked for in the copy (a
     /// window is 4 MiB whatever was asked: measured for the memory line).
@@ -128,6 +126,9 @@ pub(crate) struct Shadow {
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
+    /// Set only for a standalone committed upload. Removing a packed buffer
+    /// would not free the shared heap.
+    shed_uploaded: bool,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -1476,17 +1477,16 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    let figures = crate::cardmem::figures();
+    let mut trim = figures.filter(|f| f.budget != 0).map_or(0, |f| f.trim_bytes());
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-        if map.is_empty() {
-            return;
-        }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         // With the card's memory at its target, a window whose copy is in
         // it goes after the shortest wait, whatever the PC's memory says.
-        let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
+        let vram_tight = figures.is_some_and(|f| f.used.saturating_add(f.reserve()) >= f.target());
         let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
         let idle: Vec<(u64, u64)> = map
             .iter()
@@ -1510,11 +1510,179 @@ pub(crate) fn let_go_idle() {
         });
     }
     for shadow in gone {
+        if shadow.mapped || shadow.card.is_some() {
+            trim = trim.saturating_sub(shadow.len);
+        }
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
         // Nothing runs now and nothing names it: freed at once unless a
         // submission is running after all.
         crate::host::retire(shadow);
+    }
+    if trim != 0 && shed_uploaded_copies() && UPLOADED_LIVE[0].load(Ordering::Relaxed) != 0 {
+        let gone = take_idle_uploads(&BUFFERS, trim, |used| crate::host::long_ago(used, 2_000, IDLE_FRAMES));
+        if !gone.is_empty() {
+            crate::host::trail(|| format!("sweep: {} idle CPU-backed buffer copies released under VRAM pressure", gone.len()));
+        }
+        for copy in gone {
+            crate::host::retire(copy);
+        }
+    }
+}
+
+fn shed_uploaded_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_SHED_UPLOADED_COPIES").is_none_or(|v| v != "0"))
+}
+
+/// The title's bytes are authoritative only for a buffer still in the
+/// CPU-written class. Keep its registration so lookup queues a fresh full
+/// upload before any subsequent use. Retire outside the table lock.
+fn take_idle_uploads(buffers: &RwLock<Buffers>, bytes: u64, idle: impl Fn(u64) -> bool) -> Vec<Arc<Shadow>> {
+    if bytes == 0 {
+        return Vec::new();
+    }
+    let mut candidates: Vec<_> = {
+        let map = buffers.read().unwrap_or_else(|e| e.into_inner());
+        map.iter()
+            .filter_map(|(&key, entry)| {
+                let s = entry.shadow.as_ref()?;
+                if !s.shed_uploaded || Arc::strong_count(s) != 1 {
+                    return None;
+                }
+                let used = s.used.load(Ordering::Relaxed);
+                idle(used).then_some((used, std::cmp::Reverse(s.len), key, s.id))
+            })
+            .collect()
+    };
+    // Oldest first, largest first on a tie. Skip opening the table for
+    // changes entirely when nothing has aged out.
+    candidates.sort_unstable();
+    let mut gone = Vec::new();
+    let mut remaining = bytes;
+    if candidates.is_empty() {
+        return gone;
+    }
+    let mut map = buffers.write().unwrap_or_else(|e| e.into_inner());
+    for (used, _, key, id) in candidates {
+        let Some(entry) = map.get_mut(&key) else { continue };
+        let Some(object) = &entry.object else { continue };
+        // Exclusivity excludes lists, queued uploads and even weak handles.
+        // Check COM ownership here too, with lookup and resident_resource
+        // excluded: descriptor slots can outlive the Arc that created them.
+        let Some(s) = entry.shadow.as_mut().and_then(Arc::get_mut) else { continue };
+        if s.id != id || !s.shed_uploaded || s.used.load(Ordering::Relaxed) != used
+            || entry.taken || entry.upload || !s.owned || s.mapped || !s.data.is_null()
+            || s.window || s.taken || s.pieces || s.fed || s.card.is_some() || s.lines.is_some() || s.readback.is_some()
+            || !s.uploaded.as_ref().is_some_and(|o| Arc::ptr_eq(o, object))
+            || s.start != key.0 || s.start + s.len != entry.end
+            || !object.in_class() || object.lock_open() || s.writes_pending()
+            || crate::host::flights_write(key.0 as usize, entry.end as usize)
+            || crate::host::references(&s.buffer) != 1
+        {
+            continue;
+        }
+        if gone.is_empty() {
+            OPENED.fetch_add(1, Ordering::Release);
+        }
+        remaining = remaining.saturating_sub(s.len.next_multiple_of(1 << 16));
+        crate::descriptor::stage::changed(key.0, entry.end);
+        gone.push(entry.shadow.take().unwrap());
+        if remaining == 0 {
+            break;
+        }
+    }
+    gone
+}
+
+#[cfg(test)]
+mod uploaded_shed_tests {
+    use super::*;
+    use windows::Win32::Graphics::{
+        Direct3D::D3D_FEATURE_LEVEL_12_0,
+        Direct3D12::*,
+        Dxgi::{Common::DXGI_SAMPLE_DESC, CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4},
+    };
+
+    fn warp() -> Option<ID3D12Device> {
+        let mut device = None;
+        // SAFETY: local COM outputs and a live WARP adapter.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            let adapter: IDXGIAdapter1 = factory.EnumWarpAdapter().ok()?;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+        }
+        device
+    }
+
+    #[test]
+    fn only_unheld_cold_standalone_uploads_are_shed_and_registration_survives() {
+        let Some(device) = warp() else {
+            eprintln!("no WARP device, skipping uploaded copy test");
+            return;
+        };
+        let mut map = Buffers::new();
+        let key = |i: u64| (0x9800_0000 + (i << 16), 1usize);
+        for i in 0..9 {
+            let start = key(i).0;
+            let obj = crate::bufobj::Object::new(start as usize, 4096, 0, 0, crate::bufobj::Heap::WcHeap, false, false);
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 65536,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: complete committed buffer description with a live out pointer.
+            unsafe {
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer,
+                ).unwrap();
+            }
+            let mut s = Shadow::new(buffer.unwrap(), std::ptr::null_mut(), 0, start, 4096);
+            s.uploaded = Some(obj.clone());
+            s.owned = true;
+            s.shed_uploaded = i != 2; // packed or disabled
+            s.used.store(if i == 3 { 100 } else { i }, Ordering::Relaxed);
+            UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
+            UPLOADED_LIVE[1].fetch_add(65536, Ordering::Relaxed);
+            match i {
+                4 => s.pending.get_mut().unwrap().push((0, 128)),
+                5 => crate::bufobj::lock_opened(&obj),
+                6 => obj.leave(crate::bufobj::Leave::ShaderWrites),
+                _ => {}
+            }
+            map.insert(key(i), Entry {
+                end: start + 4096, shadow: Some(Arc::new(s)), taken: false, upload: false, object: Some(obj),
+            });
+        }
+        let held = map[&key(7)].shadow.clone().unwrap();
+        let view = map[&key(8)].shadow.as_ref().unwrap().buffer.clone();
+        let obj = map[&key(0)].object.clone().unwrap();
+        let table = RwLock::new(map);
+        let sweep = |bytes| take_idle_uploads(&table, bytes, |used| used < 50);
+        assert!(sweep(0).is_empty());
+        let first = sweep(65536);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].start, key(0).0);
+        {
+            let map = table.read().unwrap();
+            let entry = &map[&key(0)];
+            assert!(entry.shadow.is_none());
+            assert!(Arc::ptr_eq(entry.object.as_ref().unwrap(), &obj));
+            assert!(obj.in_class());
+        }
+        let second = sweep(u64::MAX);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].start, key(1).0);
+        drop((held, view));
+        assert_eq!(sweep(u64::MAX).len(), 2);
     }
 }
 
@@ -1595,11 +1763,9 @@ impl Shadow {
         self.id
     }
 
-    /// An answer of [`find`] the bind path kept (`crate::draw`) is used again: a window's use is noted
-    /// as [`loose`] notes each ask, so that [`let_go_idle`] lets it go only
-    /// after the idle time from its last use.
+    /// Refresh the idle age when the bind path reuses an earlier answer.
     pub(crate) fn used_again(&self) {
-        if self.window {
+        if self.window || self.shed_uploaded {
             crate::host::note_used(&self.used);
         }
     }
@@ -1692,6 +1858,7 @@ impl Shadow {
         // noted (the open-lock count), and the first use of each list said
         // to the open-lock diagnostic of the two watched rings.
         if let Some(object) = &self.uploaded {
+            self.used_again();
             if object.lock_open() && list.note_open_use(object) {
                 #[cfg(feature = "diagnostics")]
                 crate::bufobj::rings::used(object, address, asked, len, ask.who_words());
@@ -1775,6 +1942,7 @@ impl Shadow {
             fed: false,
             lines: None,
             uploaded: None,
+            shed_uploaded: false,
             readback: None,
             held: Default::default(),
         }
@@ -2006,6 +2174,8 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        // Host::uav_buffer creates an independent committed resource.
+        shadow.shed_uploaded = shed_uploaded_copies();
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)
@@ -2428,12 +2598,13 @@ impl Shadow {
         }
         let base = start / PAGE;
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        busy.into_iter().find_map(|(a, e)| match crate::watch::asked(a, e) {
-            Some((_, written)) => written
-                .into_iter()
-                .any(|(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
-                .then_some(2),
-            None => Some(1),
+        busy.into_iter().find_map(|(a, e)| {
+            match crate::watch::asked_any(a, e, |page, write| {
+                page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at)
+            }) {
+                Some(stale) => stale.then_some(2),
+                None => Some(1),
+            }
         })
     }
 
@@ -3491,6 +3662,7 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
             .find(|(_, e)| e.object.as_ref().is_some_and(|o| Arc::ptr_eq(o, object)))
             .and_then(|(_, e)| e.shadow.clone())
             .filter(|s| s.uploaded.is_some())
+            .inspect(|s| s.used_again())
     };
     match shadow {
         Some(shadow) => {
@@ -3621,7 +3793,8 @@ struct Sends {
 static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     sends: Vec::new(),
     staging: crate::staging::Staging::new(
-        "upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory, 0, crate::host::finished,
+        // Keep at most 48 MiB of frequent uploads local when the placement budget allows.
+        "upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory, 3, crate::host::finished,
     ),
 });
 /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
@@ -3840,7 +4013,10 @@ pub(crate) fn resident_resource(address: u64) -> Option<ID3D12Resource> {
         .rev()
         .take(64)
         .find(|(_, e)| e.end > address)
-        .and_then(|(_, e)| e.shadow.as_ref().map(|s| s.buffer.clone()))
+        .and_then(|(_, e)| e.shadow.as_ref().map(|s| {
+            s.used_again();
+            s.buffer.clone()
+        }))
 }
 
 /// The copy of the innermost title buffer holding `[address, address +
@@ -4423,7 +4599,10 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 }
                 match &entry.object {
                     // A buffer object in its class: its copy as made.
-                    Some(object) if object.in_class() => return Some(shadow.clone()),
+                    Some(object) if object.in_class() => {
+                        shadow.used_again();
+                        return Some(shadow.clone());
+                    }
                     // One that left its class: once its uploaded copy is
                     // replaced (below), the mirrored copy.
                     Some(_) if shadow.uploaded.is_some() => {}
@@ -4488,6 +4667,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // replaced; any other copy another thread stored is the answer.
             let stale = !seen.in_class && entry.shadow.as_ref().is_some_and(|s| s.uploaded.is_some());
             if !stale && let Some(shadow) = &entry.shadow {
+                shadow.used_again();
                 let shadow = shadow.clone();
                 drop(map);
                 lost(copy);

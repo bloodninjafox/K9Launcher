@@ -33,6 +33,9 @@ macro_rules! once {
 /// it out for a copy (the same bytes: the texels are as wide), the written
 /// texture's layout first.
 struct Through {
+    // Host texture descriptions are immutable. A replacement gets a fresh serial.
+    serials: (u64, u64),
+    bytes: u64,
     buffer: ID3D12Resource,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -64,19 +67,21 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
-    let (Some(to), Some(from)) = (
-        crate::resource::host_resource(placed),
-        crate::resource::host_resource(source),
+    let (Some(to_copy), Some(from_copy)) = (
+        crate::resource::host_copy(placed),
+        crate::resource::host_copy(source),
     ) else {
         return false;
     };
     let Some(host) = host() else { return false };
-    let through = {
+    let (to, from) = (&to_copy.texture, &from_copy.texture);
+    let serials = (from_copy.serial, to_copy.serial);
+    let (through, rebuilt) = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
         match map.get(&(placed as usize)) {
-            Some(through) => through.clone(),
-            None => {
+            Some(through) if through.serials == serials => (through.clone(), false),
+            previous => {
                 // SAFETY: live textures.
                 let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
                 // Levels times layers (a volume's slices are one part).
@@ -125,18 +130,23 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         && (fa.Width, fa.Height, fa.Depth, fa.RowPitch)
                             == (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
                 });
-                if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
+                if bytes[0] == 0 || bytes[0] == u64::MAX || bytes[0] != bytes[1] || !alike {
                     return false;
                 }
-                let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes[0]) else {
-                    return false;
+                let buffer = if let Some(old) = previous.filter(|old| old.bytes == bytes[0]) {
+                    old.buffer.clone()
+                } else {
+                    let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes[0]) else {
+                        return false;
+                    };
+                    crate::host::name(&buffer, || {
+                        format!(
+                            "alias copy {}x{} f{} to f{}",
+                            of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
+                        )
+                    });
+                    buffer
                 };
-                crate::host::name(&buffer, || {
-                    format!(
-                        "alias copy {}x{} f{} to f{}",
-                        of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
-                    )
-                });
                 tracing::debug!(
                     view = ?placed,
                     texture = ?source,
@@ -149,11 +159,13 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 );
                 let [of_written, of_read] = rows;
                 let through = Arc::new(Through {
+                    serials,
+                    bytes: bytes[0],
                     buffer,
                     parts: of_written.into_iter().zip(of_read).collect(),
                 });
                 map.insert(placed as usize, through.clone());
-                through
+                (through, true)
             }
         }
     };
@@ -164,11 +176,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // a layout shaders read it in, which holds a copy's read
     // (`crate::barriers`); the view's own texture is one the title does
     // not track, in the common layout, which holds the copy's write.
-    let written = crate::resource::host_side(source).is_some_and(|(copy, _)| list.uses(source, &copy, COPY_SOURCE));
-    if !first && !written {
+    let written = list.uses(source, &from_copy, COPY_SOURCE);
+    if !first && !written && !rebuilt {
         return true;
     }
-    crate::list::uses(list, placed, COPY_DEST);
+    list.uses(placed, &to_copy, COPY_DEST);
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -246,6 +258,65 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     }
     list.keep(&through.buffer);
     true
+}
+
+#[test]
+fn alias_rebuilds_footprints_when_the_source_format_changes() {
+    use std::ptr::{from_ref, null};
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::core::{IUnknown, Interface};
+
+    let Some(host) = host() else {
+        eprintln!("skip: no D3D12 device");
+        return;
+    };
+    let texture = |format, flags| {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            CreationNodeMask: 1,
+            VisibleNodeMask: 1,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 4,
+            Height: 4,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: flags,
+            ..Default::default()
+        };
+        let mut raw = null();
+        assert_eq!(
+            crate::resource::create_committed(
+                null(), from_ref(&heap).cast(), 0, from_ref(&desc).cast(), 0, null(),
+                &crate::resource::PAGEABLE_IIDS[0], &mut raw,
+            ),
+            crate::object::S_OK
+        );
+        assert!(!raw.is_null());
+        // SAFETY: create_committed returned one owned guest reference.
+        unsafe { IUnknown::from_raw(raw.cast_mut().cast()) }
+    };
+    let placed = texture(DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_NONE);
+    let rgba = texture(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    let rg = texture(DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    let list = host.new_list().unwrap();
+    let refresh = |source: &IUnknown| {
+        let view: This = placed.as_raw().cast();
+        assert!(alias(&list, view, source.as_raw().cast()));
+        THROUGH.lock().unwrap_or_else(|e| e.into_inner()).as_ref().unwrap()[&(view as usize)].clone()
+    };
+    let before = refresh(&rgba);
+    assert!(Arc::ptr_eq(&before, &refresh(&rgba)));
+    let after = refresh(&rg);
+    assert_eq!(before.parts[0].0.Footprint.Format, DXGI_FORMAT_R8G8B8A8_UNORM);
+    assert_eq!(after.parts[0].0.Footprint.Format, DXGI_FORMAT_R16G16_FLOAT);
+    assert_eq!(after.parts[0].1.Footprint.Format, DXGI_FORMAT_R32_UINT);
+    assert_eq!(before.buffer.as_raw(), after.buffer.as_raw());
+    list.close();
 }
 
 /// A host copy or resolve writes `resource`: its contents are on the host,

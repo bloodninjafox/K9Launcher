@@ -125,9 +125,11 @@ pub(super) const FG_TYPES: [&str; 5] = ["auto", "dlss", "fsr", "fsr4", "apex"];
 pub(super) const APEX: usize = 4;
 pub(super) const FG_TYPE_LABELS: [&str; 4] = ["Auto", "DLSS", "FSR 3", "FSR 4"];
 /// Stored fps value, then the label the row shows. 40 is kept from the old menu; 120 is the engine's.
-pub(super) const CAPS: [(&str, &str); 5] = [
+pub(super) const CAPS: [(&str, &str); 7] = [
     ("30", "30 fps"),
     ("40", "40 fps"),
+    ("45", "45 fps"),
+    ("50", "50 fps"),
     ("60", "60 fps"),
     ("120", "120 fps"),
     ("1000", "Uncapped"),
@@ -156,6 +158,7 @@ pub(super) struct Opt {
     pub on: Option<u8>,
 }
 
+const AUTO_ON_OFF: &[(&str, &str)] = &[("", "Auto"), ("1", "On"), ("0", "Off")];
 const OFF_ON: &[(&str, &str)] = &[("", "Off"), ("1", "On")];
 const ON_OFF: &[(&str, &str)] = &[("1", "On"), ("", "Off")];
 const SHOWN_HIDDEN: &[(&str, &str)] = &[("", "Shown"), ("0", "Hidden")];
@@ -235,8 +238,8 @@ pub(super) const OPTS: &[Opt] = &[
     Opt { key: "LARP_DLSS5_STRENGTH", label: "Strength", help: "How strongly DLSS 5 reworks the picture. 1 is NVIDIA's normal amount. Lower keeps more of the game's own look. 2 is the strongest.", choices: &[("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1", "1 normal"), ("1.25", "1.25"), ("1.5", "1.5"), ("1.75", "1.75"), ("2", "2 max")], quiet: 3, on: None },
     Opt { key: "LARP_DLSS5_STYLE", label: "Look", help: "The look DLSS 5 aims for. Default lets NVIDIA choose. Natural and Cinematic ask for that look instead.", choices: &[("0", "Default"), ("1", "Natural"), ("2", "Cinematic")], quiet: 0, on: None },
     Opt { key: "LARP_DLSS5_PRESET", label: "DLSS 5 model", help: "Which of NVIDIA's DLSS 5 models runs. Default lets NVIDIA choose. Try another only if the picture looks wrong.", choices: &[("0", "Default"), ("1", "Preset 1"), ("2", "Preset 2"), ("3", "Preset 3")], quiet: 0, on: None },
-    Opt { key: "LARP_DLSS5_TONE", label: "Local tone", help: "How much DLSS 5 changes light and shade, area by area. 1 is normal. Lower keeps the game's own lighting. Higher deepens it.", choices: DLSS5_AMOUNTS, quiet: 4, on: None },
-    Opt { key: "LARP_DLSS5_STRUCTURE", label: "Detail", help: "How much DLSS 5 reworks fine detail, such as cloth, stone and skin. 1 is normal. Lower leaves surfaces closer to the game's. Higher adds more.", choices: DLSS5_AMOUNTS, quiet: 4, on: None },
+    Opt { key: "LARP_DLSS5_TONE", label: "Local tone", help: "How much DLSS 5 changes light and shade, area by area. 1 is normal. Lower keeps the game's own lighting. Higher deepens it.", choices: DLSS5_AMOUNTS, quiet: 6, on: None },
+    Opt { key: "LARP_DLSS5_STRUCTURE", label: "Detail", help: "How much DLSS 5 reworks fine detail, such as cloth, stone and skin. 1 is normal. Lower leaves surfaces closer to the game's. Higher adds more.", choices: DLSS5_AMOUNTS, quiet: 6, on: None },
     Opt { key: "LARP_DLSS5_FACES", label: "Character mask", help: "Lets DLSS 5 find people, so Skin detail applies to their skin. It also shifts the rest of the picture's brightness slightly. Off is the normal setting.", choices: OFF_ON, quiet: 0, on: Some(1) },
     Opt { key: "LARP_DLSS5_SKIN", label: "Skin detail", help: "How much DLSS 5 reworks the skin of the people Character mask finds. Stock is NVIDIA's own amount, and 0 changes skin the least. It does nothing while Character mask is off.", choices: &[("-1", "Stock"), ("0", "0"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1", "1")], quiet: 0, on: None },
     Opt { key: "LARP_DLSS5_UI", label: "Menu correction", help: "NVIDIA's fix for menus and text drawn under DLSS 5. Leave it off unless the on-screen text looks wrong with DLSS 5 on.", choices: OFF_ON, quiet: 0, on: Some(1) },
@@ -245,7 +248,7 @@ pub(super) const OPTS: &[Opt] = &[
     Opt { key: "LARP_REFLEX", label: "Reflex", help: "NVIDIA's low-latency mode. Frames don't wait in line before they reach the screen, so the controls answer sooner. Frame generation needs it. Boost also keeps the graphics card at full speed. Off adds delay. On is the usual choice.", choices: &[("on", "On"), ("boost", "Boost"), ("off", "Off")], quiet: 0, on: None },
     // The streamer's own, sent by `streamer_env` only when not the quiet
     // step (an empty value is the engine's own default): `STREAMER_ONLY`.
-    Opt { key: "LARP_SUBRENDER_WORKERS", label: "Async compute", help: "Lets the game run some of its graphics work beside the drawing, as on the console. On keeps the game's own 5 drawing threads with that work on. Off gives the drawing 8 threads and turns that work off, which is usually faster on this processor. On this build that work still shares the drawing's queue on the card, so try both and compare the frame rate.", choices: &[("", "Off"), ("5", "On")], quiet: 0, on: Some(1) },
+    Opt { key: "LARP_SUBRENDER_WORKERS", label: "Render workers", help: "CPU threads that record drawing commands. Five keeps the original thread count. Auto uses up to eight on supported builds. More threads can compete with streaming and simulation.", choices: &[("", "Auto"), ("5", "5"), ("6", "6"), ("7", "7"), ("8", "8")], quiet: 0, on: None },
     Opt { key: "LARP_PRESENT_SIZE", label: "Full-size window", help: "Sends the whole picture to the window even when the window is smaller, such as 4K in a 1080p window or over Parsec. Off shrinks it to the window first, which saves graphics time. On keeps every pixel, for recording or screenshots.", choices: &[("", "Off"), ("picture", "On")], quiet: 0, on: Some(1) },
     Opt { key: "LARP_PERF_OVERLAY", label: "Performance panel", help: "Shows the frame rate, frame times, graphics load and memory in the top left corner from the start. F9 shows or hides it in the game either way.", choices: OFF_ON_EMPTY, quiet: 0, on: Some(1) },
     Opt { key: "LARP_DLSS_MIP_BIAS", label: "DLSS texture sharpness", help: "How sharp textures are drawn before DLSS enlarges the picture. Auto matches the DLSS mode, as NVIDIA advises. Lower numbers are sharper and can shimmer. Off draws them as if DLSS were off, which looks softer.", choices: &[("", "Auto"), ("off", "Off"), ("-0.5", "-0.5"), ("-1", "-1"), ("-1.5", "-1.5"), ("-2", "-2")], quiet: 0, on: None },
@@ -277,11 +280,20 @@ pub(super) const OPTS: &[Opt] = &[
     Opt { key: "LARP_TITLE_WATER", label: "Water", help: "Quality of water. Untested on this engine: the game reads it, but what it changes here is not confirmed. Game's own leaves the game's value. The in-game F10 menu has the same setting; what you pick there shows here after you play.", choices: TITLE_QUALITY, quiet: 0, on: None },
     Opt { key: "LARP_TITLE_PARTICLES", label: "Particles", help: "Quality of smoke, sparks, dust and other particles. Untested on this engine: the game reads it, but what it changes here is not confirmed. Game's own leaves the game's value. The in-game F10 menu has the same setting; what you pick there shows here after you play.", choices: TITLE_QUALITY, quiet: 0, on: None },
     Opt { key: "LARP_DLSS5_PASSES", label: "DLSS 5 passes", help: "How many times DLSS 5 runs on each frame. Each extra pass runs the model again on the last pass's picture, for a stronger look. 1 is the normal single pass. Each extra pass costs about as much graphics time as the first, and more graphics memory, so 2 or more lowers the frame rate. The strength of passes 2 to 4 is set in the add-on's in-game panel. Only the RenoDX DLSS 5 add-on reads this.", choices: &[("1", "1 normal"), ("2", "2"), ("3", "3"), ("4", "4 max")], quiet: 0, on: None },
-    Opt { key: "LARP_DSTORAGE_RAM_CACHE_MIB", label: "RAM cache", help: "Keeps recently loaded game data in RAM. At 1440p on Series X with frame generation off, DLAA uses up to 768 MiB and XeSS Quality uses up to 1 GiB. Other profiles choose a cap based on system memory.", choices: &[("", "Off"), ("auto", "On")], quiet: 0, on: Some(1) },
+    Opt { key: "LARP_DSTORAGE_RAM_CACHE_MIB", label: "RAM cache", help: "Reuses decoded game data in system RAM. Auto follows your graphics profile and system memory. Manual sizes are upper limits. The cache can shrink when Windows needs memory.", choices: &[("", "Off"), ("auto", "Auto"), ("256", "256 MiB"), ("512", "512 MiB"), ("768", "768 MiB"), ("1024", "1 GiB"), ("2048", "2 GiB"), ("4096", "4 GiB")], quiet: 0, on: None },
     Opt { key: "LARP_WINDOW_MODE", label: "Display mode", help: "Applies when you next press Play. Windowed has a title bar and borders. Borderless window fills the monitor without borders. Fullscreen asks Windows for fullscreen presentation; borderless is used if it is unavailable. Your rendering resolution stays the same.", choices: &[("windowed", "Windowed"), ("borderless", "Borderless window"), ("fullscreen", "Fullscreen")], quiet: 0, on: None },
     Opt { key: "LARP_TARGETED_BARRIERS", label: "Targeted GPU barriers", help: "Experimental. Limits some GPU waits to the buffers being copied. Turn off if textures flicker or disappear. Applies on the next launch.", choices: OFF_ON_EMPTY, quiet: 0, on: Some(1) },
     Opt { key: "LARP_RR", label: "DLSS Ray Reconstruction", help: "Experimental adaptive reflections use the game's reflection quality. Choose Reflections on this tab to adjust it. Requires hardware ray tracing and NVIDIA DLSS. Applies on the next launch.", choices: OFF_ON_EMPTY, quiet: 0, on: Some(1) },
     Opt { key: "LARP_FRAME_WARP", label: "Reflex 2 Frame Warp", help: "Experimental. Uses late camera input to reduce aiming delay. Requires the NVIDIA Frame Warp runtime, DLSS, Reflex On or Boost and frame generation Off. Applies on the next launch.", choices: OFF_ON_EMPTY, quiet: 0, on: Some(1) },
+    Opt { key: "LARP_VSYNC", label: "VSync", help: "Off lets the game present frames as soon as they are ready. On waits for the next monitor refresh. Half refresh waits for every second refresh, up to 30 FPS on a 60 Hz display. DLSS frame generation may use full refresh instead. Applies on the next launch.", choices: &[("0", "Off"), ("1", "On"), ("2", "Half refresh")], quiet: 0, on: None },
+    Opt { key: "K9_CARD_BUDGET_MB", label: "Video memory budget", help: "Sets a lower working budget for the renderer when other apps share your GPU. Windows can still assign less. This is a target, not a hard limit. Auto follows Windows.", choices: &[("", "Auto"), ("4096", "4 GiB"), ("6144", "6 GiB"), ("8192", "8 GiB"), ("10240", "10 GiB"), ("12288", "12 GiB"), ("14336", "14 GiB"), ("16384", "16 GiB"), ("20480", "20 GiB"), ("24576", "24 GiB"), ("32768", "32 GiB")], quiet: 0, on: None },
+    Opt { key: "LARP_CARD_HOLD_MB", label: "VRAM headroom", help: "Leaves extra room inside the budget for add-ons. Auto accounts for the DLSS 5 add-on. More headroom can cause extra texture uploads. The engine limits this to a quarter of the budget.", choices: &[("", "Auto"), ("0", "None"), ("512", "512 MiB"), ("1024", "1 GiB"), ("1536", "1.5 GiB"), ("2048", "2 GiB")], quiet: 0, on: None },
+    Opt { key: "LARP_RT_STRUCT_CACHE_MB", label: "Ray tracing cache", help: "Keeps recently used geometry ready for ray tracing. Auto uses 1 GiB. Smaller caches free memory but can cause rebuilds while driving.", choices: &[("", "Auto"), ("512", "512 MiB"), ("768", "768 MiB"), ("1024", "1 GiB"), ("1536", "1.5 GiB"), ("2048", "2 GiB")], quiet: 0, on: None },
+    Opt { key: "LARP_MIP_SOFT_CAP", label: "Trim idle textures", help: "Reclaims old, unused texture copies when the cache grows. Keeps the selected texture quality. Revisiting an area may require another upload. Auto follows the rendering profile.", choices: AUTO_ON_OFF, quiet: 0, on: None },
+    Opt { key: "LARP_ALIAS_SHARE", label: "Share GPU allocations", help: "Experimental. Lets compatible resources reuse GPU memory. Try Off if objects flicker or textures go missing. Auto uses your graphics profile and GPU budget.", choices: AUTO_ON_OFF, quiet: 0, on: None },
+    Opt { key: "LARP_RESIDENCY_PRIORITY", label: "GPU memory priority", help: "Asks Windows to keep frequently used GPU resources in video memory first. Auto uses the engine default, which enables priorities on supported devices.", choices: AUTO_ON_OFF, quiet: 0, on: None },
+    Opt { key: "LARP_D16_BIAS", label: "Headlight shadow fix", help: "Corrects shadow depth when the game uses a 16-bit shadow map. Auto enables the fix. Try Off if headlight shadows appear detached from objects.", choices: AUTO_ON_OFF, quiet: 0, on: None },
+    Opt { key: "LARP_DSTORAGE_CACHE_GB", label: "Disk cache limit", help: "Limits new decoded texture data kept on disk between runs. Auto allows up to 256 GiB. Lowering this limit leaves existing files in place. Read only stops new entries.", choices: &[("", "Auto"), ("0", "Read only"), ("8", "8 GiB"), ("16", "16 GiB"), ("32", "32 GiB"), ("64", "64 GiB"), ("128", "128 GiB"), ("256", "256 GiB")], quiet: 0, on: None },
 ];
 
 /// An off-on switch whose off step sends nothing.
@@ -289,7 +301,7 @@ const OFF_ON_EMPTY: &[(&str, &str)] = &[("", "Off"), ("1", "On")];
 
 /// Rows only the streamer reads. Each is sent by `streamer_env` when its step
 /// has a value; Leila's page leaves them out.
-pub(super) const STREAMER_ONLY: [&str; 12] = [
+pub(super) const STREAMER_ONLY: [&str; 20] = [
     "LARP_SUBRENDER_WORKERS",
     "LARP_PRESENT_SIZE",
     "LARP_PERF_OVERLAY",
@@ -302,6 +314,14 @@ pub(super) const STREAMER_ONLY: [&str; 12] = [
     "LARP_TARGETED_BARRIERS",
     "LARP_RR",
     "LARP_FRAME_WARP",
+    "LARP_VSYNC",
+    "LARP_CARD_HOLD_MB",
+    "LARP_RT_STRUCT_CACHE_MB",
+    "LARP_MIP_SOFT_CAP",
+    "LARP_ALIAS_SHARE",
+    "LARP_RESIDENCY_PRIORITY",
+    "LARP_D16_BIAS",
+    "LARP_DSTORAGE_CACHE_GB",
 ];
 
 /// The game's quality levels as the engine's settings file writes them.
@@ -353,7 +373,7 @@ const TITLE_SETTINGS: [(&str, &str, bool); 22] = [
 /// A row only the streamer reads: an engine switch or one of the game's own
 /// settings. Leila's page leaves them out.
 pub(super) fn streamer_only(key: &str) -> bool {
-    STREAMER_ONLY.contains(&key) || key.starts_with("LARP_TITLE_")
+    key == "K9_CARD_BUDGET_MB" || STREAMER_ONLY.contains(&key) || key.starts_with("LARP_TITLE_")
 }
 
 /// The engine's settings file for the game, once the engine has made it at
@@ -364,7 +384,7 @@ pub(super) fn title_settings_ini() -> Option<PathBuf> {
 }
 
 /// Local tone and Detail: 0 to 2, where 1 is NVIDIA's own.
-const DLSS5_AMOUNTS: &[(&str, &str)] = &[("0", "0"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1", "1 normal"), ("1.25", "1.25"), ("1.5", "1.5"), ("1.75", "1.75"), ("2", "2 max")];
+const DLSS5_AMOUNTS: &[(&str, &str)] = &[("0", "0"), ("0.25", "0.25"), ("0.45", "0.45"), ("0.5", "0.5"), ("0.7", "0.7"), ("0.75", "0.75"), ("1", "1 normal"), ("1.25", "1.25"), ("1.5", "1.5"), ("1.75", "1.75"), ("2", "2 max")];
 
 /// The DLSS 5 rows after its switch, in the order the engine reads them.
 pub(super) const DLSS5_SETTINGS: [&str; 9] = [
@@ -473,7 +493,7 @@ fn on(map: &BTreeMap<String, String>, key: &str, unset: bool) -> bool {
 }
 
 /// The old menu stored a frame interval in milliseconds. 33.333 was its
-/// untouched default, and this engine is locked to a 60 fps title request.
+/// untouched default. An explicit fps selection takes priority.
 fn fps_from_saved(own: &BTreeMap<String, String>, menu: &BTreeMap<String, String>) -> String {
     if let Some(fps) = own.get("fps") {
         if CAPS.iter().any(|(v, _)| v == fps) || fps.parse::<u32>().is_ok() {
@@ -483,7 +503,11 @@ fn fps_from_saved(own: &BTreeMap<String, String>, menu: &BTreeMap<String, String
     let Some(ms) = menu.get("frame_interval_ms").and_then(|v| v.parse::<f64>().ok()) else {
         return "60".into();
     };
-    if (ms - 25.0).abs() < 0.05 {
+    if (ms - 22.222).abs() < 0.05 {
+        "45".into()
+    } else if (ms - 20.0).abs() < 0.05 {
+        "50".into()
+    } else if (ms - 25.0).abs() < 0.05 {
         "40".into()
     } else if ms <= 0.05 {
         "1000".into()
@@ -656,6 +680,8 @@ impl Choices {
         let ms = match self.fps.as_str() {
             "30" => "33.333",
             "40" => "25.000",
+            "45" => "22.222",
+            "50" => "20.000",
             "60" => "16.667",
             "120" => "8.333",
             _ => "0.000",
@@ -878,6 +904,10 @@ impl Choices {
             "--console".into(),
             console.into(),
         ];
+        let budget = self.tune_raw("K9_CARD_BUDGET_MB");
+        if !budget.is_empty() {
+            args.extend(["--card-budget".into(), budget.into()]);
+        }
         if self.skip_intro {
             args.push("--".into());
             args.push("-skipToIIS".into());
@@ -933,9 +963,20 @@ impl Choices {
             if matches!(mode, "quality" | "dlaa") && std::env::var_os("LARP_MIP_SOFT_CAP").is_none() {
                 env.insert("LARP_MIP_SOFT_CAP".into(), "1".into());
             }
-            if mode == "dlaa" && std::env::var_os("LARP_BATCH_SPLIT").is_none() {
-                env.insert("LARP_BATCH_SPLIT".into(), "1".into());
+            if mode == "dlaa" {
+                // On this route a second direct queue costs more in fence waits than it overlaps.
+                for key in ["LARP_BATCH_SPLIT", "LARP_ONE_QUEUE"] {
+                    if std::env::var_os(key).is_none() {
+                        env.insert(key.into(), "1".into());
+                    }
+                }
             }
+        }
+        if scene_1440 && mode == "quality" && self.fg_key() == "dlss"
+            && self.streamer_framegen() == "2x" && self.tune_value("LARP_REFLEX") == "boost"
+            && std::env::var_os("LARP_REFLEX_MARKER_OPT").is_none()
+        {
+            env.insert("LARP_REFLEX_MARKER_OPT".into(), "1".into());
         }
         env.insert("LARP_SHARPENING".into(), self.streamer_sharpen());
         env.insert("LARP_REFLEX".into(), self.tune_value("LARP_REFLEX").into());
@@ -1025,7 +1066,7 @@ impl Choices {
     /// row says: K at DLAA, Quality and Balanced, M at Performance, L at Ultra
     /// Performance. Left unset, the streamer runs M at every mode, the heavier
     /// model at DLAA. A letter is sent as it is.
-    fn streamer_preset(&self) -> &'static str {
+    pub(super) fn streamer_preset(&self) -> &'static str {
         let at = self.tune[opt_at("LEILA_DLSS_PRESET")] as usize;
         match OPTS[opt_at("LEILA_DLSS_PRESET")].choices.get(at).map_or("", |(v, _)| *v) {
             "k" => "K",
@@ -1072,13 +1113,14 @@ impl Choices {
     }
 
     /// The streamer stops at 4x. A 5x or 6x menu step is sent as 4x.
-    fn streamer_framegen(&self) -> &'static str {
+    pub(super) fn streamer_framegen(&self) -> &'static str {
         // Frame generation is DLSS or FSR. A XeSS step leaves it off.
         if self.xess() {
             return "off";
         }
         match self.framegen_times() {
             0 | 1 => "off",
+            _ if self.streamer_generator() == "fsr" => "2x",
             2 => "2x",
             3 => "3x",
             _ => "4x",
@@ -1090,7 +1132,7 @@ impl Choices {
     }
 
     /// Apex intercepts the Streamline DLSS-G input in its own runtime folder.
-    fn streamer_generator(&self) -> &'static str {
+    pub(super) fn streamer_generator(&self) -> &'static str {
         match self.fg_key() {
             "fsr" | "fsr4" => "fsr",
             _ => "dlss",
@@ -1976,6 +2018,17 @@ fsr_profile=off
     }
 
     #[test]
+    fn vsync_round_trips_and_reaches_the_renderer() {
+        for (setting, want) in [("", "0"), ("invalid", "0"), ("0", "0"), ("1", "1"), ("2", "2")] {
+            let c = Choices::read(&format!("LARP_VSYNC={setting}\n"), "");
+            let saved = Choices::read(&c.own(), &c.menu(""));
+            for pick in [&c, &saved] {
+                assert_eq!(pick.streamer_env().get("LARP_VSYNC").map(String::as_str), Some(want));
+            }
+        }
+    }
+
+    #[test]
     fn display_modes_round_trip_and_reach_the_engine() {
         for mode in ["windowed", "borderless", "fullscreen"] {
             let c = Choices::read(&format!("LEILA_FULLSCREEN=1\nLARP_WINDOW_MODE={mode}\n"), "");
@@ -1987,6 +2040,47 @@ fsr_profile=off
         assert_eq!(old.streamer_env().get("LARP_WINDOW_MODE").map(String::as_str), Some("borderless"));
         let invalid = Choices::read("LARP_WINDOW_MODE=unknown\n", "");
         assert_eq!(invalid.streamer_env().get("LARP_WINDOW_MODE").map(String::as_str), Some("windowed"));
+    }
+
+    #[test]
+    fn disk_cache_and_intermediate_frame_limits_round_trip() {
+        for fps in ["45", "50"] {
+            let c = Choices::read(&format!("fps={fps}\nLARP_DSTORAGE_CACHE_GB=32\nLARP_SUBRENDER_WORKERS=7\nLARP_DSTORAGE_RAM_CACHE_MIB=512\n"), "");
+            let menu = c.menu("");
+            assert_eq!(Choices::read("", &menu).fps, fps);
+            let env = Choices::read(&c.own(), &menu).streamer_env();
+            assert_eq!(env["LARP_FRAME_RATE"], fps);
+            assert_eq!(env["LARP_DSTORAGE_CACHE_GB"], "32");
+            assert_eq!(env["LARP_SUBRENDER_WORKERS"], "7");
+            if std::env::var_os("LARP_DSTORAGE_RAM_CACHE_MIB").is_none() {
+                assert_eq!(env["LARP_DSTORAGE_RAM_CACHE_MIB"], "512");
+            }
+        }
+    }
+
+    #[test]
+    fn manual_video_controls_survive_a_restart_and_override_profile_defaults() {
+        let game = Path::new("game.exe");
+        let defaults = Choices::default();
+        assert!(!defaults.streamer_args(game).iter().any(|a| a == "--card-budget"));
+        let c = Choices::read(
+            "res=1440\nskip_intro=1\nK9_CARD_BUDGET_MB=12288\nLARP_CARD_HOLD_MB=0\nLARP_RT_STRUCT_CACHE_MB=768\nLARP_D16_BIAS=0\nLARP_MIP_SOFT_CAP=0\nLARP_ALIAS_SHARE=0\nLARP_RESIDENCY_PRIORITY=1\n",
+            "dlss_enabled=1\ndlss_mode=quality\ndlss_framegen=0\n",
+        );
+        let saved = Choices::read(&c.own(), &c.menu(""));
+        let args = saved.streamer_args(game);
+        let at = args.iter().position(|a| a == "--card-budget").unwrap();
+        assert_eq!(args[at + 1], "12288");
+        assert_eq!(args[at + 2], "--");
+        let env = saved.streamer_env();
+        assert!(!env.contains_key("K9_CARD_BUDGET_MB"));
+        for key in ["LARP_CARD_HOLD_MB", "LARP_MIP_SOFT_CAP", "LARP_ALIAS_SHARE", "LARP_D16_BIAS"] {
+            assert_eq!(env[key], "0", "{key}");
+        }
+        assert_eq!(env["LARP_RT_STRUCT_CACHE_MB"], "768");
+        assert_eq!(env["LARP_RESIDENCY_PRIORITY"], "1");
+        let invalid = Choices::read("K9_CARD_BUDGET_MB=2000000\n", "");
+        assert!(!invalid.streamer_args(game).iter().any(|a| a == "--card-budget"));
     }
 
     #[test]
@@ -2046,9 +2140,10 @@ fsr_profile=off
         }
         // Windowed is explicit so an inherited mode cannot override the menu.
         assert_eq!(env.get("LARP_WINDOW_MODE").map(String::as_str), Some("windowed"));
-        // The other streamer-only rows send nothing at their quiet step.
+        assert_eq!(env.get("LARP_VSYNC").map(String::as_str), Some("0"));
+        // Other streamer-only rows send nothing at their quiet step.
         for key in STREAMER_ONLY {
-            if key != "LARP_WINDOW_MODE" {
+            if !matches!(key, "LARP_WINDOW_MODE" | "LARP_VSYNC") {
                 assert!(!env.contains_key(key), "{key}");
             }
         }
@@ -2241,6 +2336,15 @@ fsr_profile=off
     }
 
     #[test]
+    fn reshade_detail_and_tone_survive_a_menu_round_trip() {
+        let ini = "[RenoDX.DLSS5]\nNRLocalStructure=0.45\nNRLocalTone=0.7\n";
+        let mut c = Choices::default();
+        c.take_dlss5_addon(ini);
+        let saved = Choices::read(&c.own(), "").dlss5_addon_text(ini);
+        assert!(saved.starts_with(ini), "{saved}");
+    }
+
+    #[test]
     fn the_dlss5_rows_go_to_the_addon_and_come_back() {
         let ini = "[GENERAL]\r\nPresetPath=.\\ReShadePreset.ini\r\n\r\n[RenoDX.DLSS5]\r\nConfigVersion=10\r\n\
                    NeuralUplift=1\r\nNRIntensity=1\r\nNRStyle=0\r\nNRCodecMode=2\r\nNRPaperWhiteScale=2.5375\r\n\
@@ -2408,14 +2512,31 @@ tree_quality = 7
             assert!(!env.contains_key("LARP_ALIAS_SHARE"));
             let mip = "LARP_MIP_SOFT_CAP";
             assert_eq!(env.get(mip).map(String::as_str), (mode == "dlaa" && std::env::var_os(mip).is_none()).then_some("1"));
-            let batch = "LARP_BATCH_SPLIT";
-            assert_eq!(env.get(batch).map(String::as_str), (mode == "dlaa" && std::env::var_os(batch).is_none()).then_some("1"));
             native.dlss_fg = 1;
-            assert!(!native.streamer_env().contains_key(batch));
+            for key in ["LARP_BATCH_SPLIT", "LARP_ONE_QUEUE"] {
+                assert_eq!(env.get(key).map(String::as_str), (mode == "dlaa" && std::env::var_os(key).is_none()).then_some("1"));
+                assert!(!native.streamer_env().contains_key(key));
+            }
             native.dlss_fg = 0;
             native.tune[opt_at("LARP_PRESENT_SIZE")] = 1;
             assert_eq!(native.streamer_env()["LARP_PRESENT_SIZE"], "picture");
         }
+    }
+
+    #[test]
+    fn dlss_quality_scheduling_preserves_overrides_and_other_profiles() {
+        let mut c = Choices::read("res=1440\nseries_s=0\nfg_type=dlss\nLARP_REFLEX=boost", "dlss_enabled=1\ndlss_mode=quality\ndlss_framegen=2");
+        let env = c.streamer_env();
+        assert_eq!(env["LARP_FRAME_GENERATION"], "2x");
+        assert!(!env.contains_key("LARP_BATCH_SPLIT"));
+        assert!(!env.contains_key("LARP_ONE_QUEUE"));
+        let key = "LARP_REFLEX_MARKER_OPT";
+        assert_eq!(env.get(key).map(String::as_str), std::env::var_os(key).is_none().then_some("1"));
+        c.fg_type = APEX;
+        assert!(!c.streamer_env().contains_key(key));
+        c.fg_type = 1;
+        c.dlss_fg = 0;
+        assert!(!c.streamer_env().contains_key("LARP_REFLEX_MARKER_OPT"));
     }
 
     #[test]

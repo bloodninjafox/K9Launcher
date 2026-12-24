@@ -24,6 +24,17 @@ pub(super) struct Matched {
 }
 
 static ROUTES: Mutex<VecDeque<Route>> = Mutex::new(VecDeque::new());
+
+/// Only a confirmed full-resolution owner texture carries the direct trace bit.
+pub(super) fn direct_owners(texture: crate::object::This, size: [u32; 2]) -> bool {
+    if !crate::draw::DIRECT_REFLECTION_OWNERS.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    let Some(copy) = resource::host_copy_made(texture) else { return false };
+    ROUTES.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| {
+        r.render == size && r.resources[1] == texture as usize && r.serials[1] == copy.serial
+    })
+}
 static CLOCK: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
 
 pub(crate) fn requested() -> bool {

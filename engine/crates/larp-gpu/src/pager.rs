@@ -79,6 +79,8 @@
 //! Here a block or an emptied small page that a read the layer serves still
 //! writes ([`install`]'s question, answered by the storage queue) rests
 //! until it does not, and is looked at again before the next block is taken.
+//! A partly occupied page stays live. Its free slots are checked against
+//! the same destination index before reuse, including the tail of a trim.
 //! The title's count leaves at the release, as the title's does.
 //!
 //! **Checks.** A wrong hand-out corrupts memory silently. Every hand-out is
@@ -467,13 +469,15 @@ impl State {
         (page < self.pages).then_some(page)
     }
 
-    /// Whether a storage read still writes the block of 2^`order` pages at
-    /// `page`. Asks the scheduler's destination index with the allocator's
-    /// lock held: counted, with its time.
+    /// Whether a storage read still writes the block of 2^`order` pages.
     fn written(&self, page: u32, order: usize) -> bool {
+        Self::written_range(self.address(page), PAGE << order)
+    }
+
+    fn written_range(address: usize, bytes: usize) -> bool {
         let Some(f) = IN_FLIGHT.get() else { return false };
         let started = std::time::Instant::now();
-        let written = f(self.address(page), PAGE << order);
+        let written = f(address, bytes);
         add(IN_FLIGHT_ASKS, 1);
         add(IN_FLIGHT_NS, started.elapsed().as_nanos() as u64);
         written
@@ -625,21 +629,44 @@ impl State {
         self.index(page, s, true);
     }
 
+    fn reuse_slots(&mut self, n: u32, gpu: bool, written: impl Fn(usize, usize) -> bool) -> Option<usize> {
+        let mut from = 0;
+        loop {
+            let page = self.runs[usize::from(gpu)][n as usize..]
+                .iter()
+                .filter_map(|set| if from == 0 { set.first() } else { set.range(from..).next() })
+                .copied()
+                .min()?;
+            let mut s = self.small[&page];
+            let mut skip = s.used;
+            while let Some(slot) = first_fit(skip, n) {
+                let address = self.address(page) + slot as usize * SLOT;
+                if !written(address, n as usize * SLOT) {
+                    s.used |= (((1u32 << n) - 1) as u16) << slot;
+                    self.set_small(page, s);
+                    return Some(address);
+                }
+                if skip == s.used {
+                    let deferred = SLOT_DEFERRALS.fetch_add(1, Relaxed) + 1;
+                    if deferred.is_power_of_two() {
+                        tracing::info!(target: "larp_gpu::performance", deferred, gpu, slots = n,
+                            "streamed memory: deferred slot reuse under a pending storage read");
+                    }
+                }
+                // Only this start is known to be blocked. The next run can
+                // overlap this one, and a later request can reuse it in full.
+                skip |= 1 << slot;
+            }
+            from = page + 1;
+        }
+    }
+
     /// `n` slots (1 to 16) in a small page of the class, from an existing
     /// page if one has them; a new page adds 64 KiB to the title's count,
     /// unless it stands at the budget.
     fn slots(&mut self, t: &Locked, n: u32, gpu: bool) -> Option<usize> {
-        if n <= 15 {
-            let found = (n as usize..=16)
-                .filter_map(|run| self.runs[usize::from(gpu)][run].first().copied())
-                .min();
-            if let Some(page) = found {
-                let mut s = self.small[&page];
-                let slot = first_fit(s.used, n).expect("a page indexed by its longest free run has it");
-                s.used |= (((1u32 << n) - 1) as u16) << slot;
-                self.set_small(page, s);
-                return Some(self.address(page) + slot as usize * SLOT);
-            }
+        if n <= 15 && let Some(address) = self.reuse_slots(n, gpu, Self::written_range) {
+            return Some(address);
         }
         if t.used() == t.budget() {
             add(REFUSED_BUDGET, 1);
@@ -972,6 +999,7 @@ const COUNTS: usize = 27;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static BREACHES: AtomicU64 = AtomicU64::new(0);
+static SLOT_DEFERRALS: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the arena committed now.
 static COMMITTED: AtomicU64 = AtomicU64::new(0);
 
@@ -1002,7 +1030,7 @@ pub(crate) fn line(frames: f64) {
          pages); refused {:.2} for the budget, {:.2} maps undone, {:.2} for room in the arena; blocks given back \
          under a read {:.2} (resting now {}); now in use {:.1} MB by its count, {:.1} MB by the title's \
          (g_mem_stream_pool_used, budget {:.1} MB), arena committed {:.1} MB ({:.1} commits and {:.1} decommits a \
-         frame, {:.3} ms in them); {:.1} asks whether a storage read writes a block, {:.3} ms in them; \
+         frame, {:.3} ms in them); {:.1} asks whether a storage read writes a range, {:.3} ms in them; \
          textures placed in it now {} of \
          {:.1} MB, {:.1} MB of that on pages that hold nothing else; loaded textures' pages given up to the system \
          since the start {:.1} MB; broken invariants since the start {}",
@@ -1038,4 +1066,53 @@ pub(crate) fn line(frames: f64) {
         mb(crate::mips::given_up_bytes()),
         BREACHES.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn released_slots_wait_for_the_read_without_blocking_other_slots() {
+        for gpu in [false, true] {
+            let mut st = State::new(PAGE, 1);
+            // Slot 0 was released under a read. Its sibling in slot 1 is live.
+            st.set_small(0, Small { gpu, used: 0b10 });
+            assert_eq!(st.reuse_slots(1, !gpu, |_, _| unreachable!()), None);
+            assert_eq!(st.reuse_slots(1, gpu, |at, _| at == PAGE), Some(PAGE + 2 * SLOT));
+            assert_eq!(st.small[&0].used, 0b110);
+            assert_eq!(st.reuse_slots(1, gpu, |_, _| false), Some(PAGE));
+            assert_eq!(st.small[&0].used, 0b111);
+        }
+    }
+
+    #[test]
+    fn trimmed_tail_can_still_supply_an_overlapping_run() {
+        let mut st = State::new(PAGE, 1);
+        st.set_small(0, Small { gpu: false, used: 0x1fff });
+        let tail = PAGE + 13 * SLOT;
+        let pending = |at, len| at <= tail && tail < at + len;
+        assert_eq!(st.reuse_slots(2, false, pending), Some(tail + SLOT));
+        assert_eq!(st.reuse_slots(1, false, pending), None);
+        assert_eq!(st.reuse_slots(1, false, |_, _| false), Some(tail));
+        assert_eq!(st.small[&0].used, u16::MAX);
+    }
+
+    #[test]
+    fn blocked_run_uses_next_indexed_page_and_recovers_in_order() {
+        let mut st = State::new(PAGE, 1024);
+        for page in [0, 1023] {
+            st.set_small(page, Small { gpu: true, used: 0xfffc });
+        }
+        let checks = std::cell::Cell::new(0);
+        let last_byte = PAGE + 2 * SLOT - 1;
+        let pending = |at, len| {
+            checks.set(checks.get() + 1);
+            at <= last_byte && last_byte < at + len
+        };
+        assert_eq!(st.reuse_slots(2, true, pending), Some(st.address(1023)));
+        assert_eq!(checks.get(), 2);
+        assert_eq!(st.reuse_slots(2, true, pending), None);
+        assert_eq!(st.reuse_slots(2, true, |_, _| false), Some(PAGE));
+    }
 }

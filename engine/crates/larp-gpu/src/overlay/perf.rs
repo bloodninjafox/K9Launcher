@@ -479,15 +479,16 @@ mod sampler {
                     Tone::Fixed,
                 ));
             }
-            rows.push(section(
-                "MEMORY",
-                format!("K9 RAM  {:.1} GB", gb(crate::host::private_resident())),
-            ));
-            rows.push(system_ram_row(super::super::worker::ram()));
-            if let Some([local, shared]) = crate::host::host().and_then(|h| h.video_memory_groups())
-            {
+            let sample = super::super::worker::memory();
+            let resident = if sample.resident == 0 {
+                "K9 RAM  --".to_owned()
+            } else {
+                format!("K9 RAM  {:.1} GB", gb(sample.resident))
+            };
+            rows.push(section("MEMORY", resident));
+            rows.push(system_ram_row(sample.ram));
+            if let Some(([local, shared], target)) = sample.video {
                 let [budget, used, ..] = local;
-                let target = crate::cardmem::figures().map_or(budget, |f| f.target());
                 let tone = if used > target {
                     Tone::Fixed
                 } else {

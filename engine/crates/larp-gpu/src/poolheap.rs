@@ -36,7 +36,7 @@
 //! from the device, the physical pages under it from `larp_hle`
 //! (`crate::regions::pool_pages`), the members packed largest first at the
 //! lowest offset where everything they would overlap shares a page with
-//! them, and a heap of what that comes to. A host whose heaps hold one kind
+//! them. Equal sizes are tried in both address orders. A host whose heaps hold one kind
 //! of resource gets a heap for targets, one for other textures and one for
 //! buffers. A member made after the layout, or whose description is not
 //! the one laid out, gets memory of its own as before (counted).
@@ -306,6 +306,63 @@ fn first_fit(placed: &[(u64, u64, usize)], shares: &[bool], size: u64, alignment
     at.checked_add(size).map(|_| at)
 }
 
+// Equal-sized targets can have different lifetimes. Reversing ties can
+// leave a slot open for a later target with fewer sharing partners.
+fn pack_heap(
+    members: &mut [(usize, u64, u64)],
+    shares: &[Vec<bool>],
+    offsets: &mut [u64],
+) -> Option<(u64, u64)> {
+    let alignment = members.iter().map(|m| m.2).max().unwrap_or(PAGE as u64);
+    let mut placed = Vec::with_capacity(members.len());
+    let mut best = None;
+    'order: for reverse in [false, true] {
+        // Indices follow the reservation's ascending address order.
+        members.sort_unstable_by_key(|&(i, size, _)| (std::cmp::Reverse(size), if reverse { !i } else { i }));
+        placed.clear();
+        let mut top = PAGE as u64;
+        for &(i, size, align) in members.iter() {
+            let Some(at) = first_fit(&placed, &shares[i], size, align) else { continue 'order };
+            top = top.max(at + size);
+            if best.is_some_and(|bytes| top >= bytes) {
+                continue 'order;
+            }
+            let pos = placed.partition_point(|&(from, _, _)| from < at);
+            placed.insert(pos, (at, at + size, i));
+        }
+        let Some(bytes) = top.checked_next_multiple_of(alignment) else { continue };
+        if best.is_none_or(|old| bytes < old) {
+            best = Some(bytes);
+            for &(at, _, i) in &placed {
+                offsets[i] = at;
+            }
+        }
+    }
+    best.map(|bytes| (bytes, alignment))
+}
+
+#[test]
+fn smaller_layout_wins_without_inventing_aliases() {
+    let page = PAGE as u64;
+    let mut members = [(0, page, page), (1, page, page), (2, page, page), (3, page, page)];
+    for pairs in [[(0, 1), (0, 2), (1, 3)], [(3, 2), (3, 1), (2, 0)]] {
+        let mut shares = vec![vec![false; 4]; 4];
+        for (a, b) in pairs {
+            shares[a][b] = true;
+            shares[b][a] = true;
+        }
+        let mut offsets = [u64::MAX; 5];
+        assert_eq!(pack_heap(&mut members, &shares, &mut offsets), Some((page * 2, page)));
+        for i in 0..4 {
+            assert!(offsets[i] == 0 || offsets[i] == page);
+            for j in 0..i {
+                assert!(offsets[i] != offsets[j] || shares[i][j]);
+            }
+        }
+        assert_eq!(offsets[4], u64::MAX);
+    }
+}
+
 #[test]
 fn sorted_walk_matches_every_candidate_end() {
     let mut seed = 17u32;
@@ -402,21 +459,13 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             }
         }
     }
-    // Largest first, each at the lowest offset (0, or the end of one
-    // placed) where everything placed that it would overlap shares a page
-    // with it.
-    let mut order: Vec<usize> = (0..ones.len()).collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
     let heaps_n = if one_heap { 1 } else { 3 };
-    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
     let mut offsets = vec![0u64; ones.len()];
-    for &i in &order {
-        let one = &ones[i];
-        let there = &mut placed[one.heap];
-        let at = first_fit(there, &shares[i], one.size, one.alignment).ok_or(Why::NoHeap)?;
-        offsets[i] = at;
-        let pos = there.partition_point(|&(from, _, _)| from < at);
-        there.insert(pos, (at, at + one.size, i));
+    let mut sizes = Vec::with_capacity(heaps_n);
+    for heap in 0..heaps_n {
+        let mut members: Vec<_> = ones.iter().enumerate().filter(|(_, o)| o.heap == heap)
+            .map(|(i, o)| (i, o.size, o.alignment)).collect();
+        sizes.push(pack_heap(&mut members, &shares, &mut offsets).ok_or(Why::NoHeap)?);
     }
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [D3D12_HEAP_FLAG_NONE; 3]
@@ -425,11 +474,9 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     };
     let mut heaps: Vec<ID3D12Heap> = Vec::new();
     let mut held = 0u64;
-    for (n, there) in placed.iter().enumerate() {
-        let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
-        let alignment = there.iter().map(|p| ones[p.2].alignment).max().unwrap_or(PAGE as u64);
+    for (n, (bytes, alignment)) in sizes.into_iter().enumerate() {
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: top.next_multiple_of(alignment),
+            SizeInBytes: bytes,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: alignment,
             Flags: flags[n],

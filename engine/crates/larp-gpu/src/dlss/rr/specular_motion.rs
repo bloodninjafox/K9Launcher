@@ -28,7 +28,7 @@ cbuffer Constants : register(b0) {
     // The texels of the hit words; 0: none, no reflected object's motion is read.
     uint hit_texels;
 };
-Texture2D<float> depth_in : register(t0);
+Texture2D<float> scene_depth_in : register(t0);
 Texture2D<float2> motion_in : register(t1);
 Texture2D<float> hit_distance_in : register(t2);
 Texture2D<float4> normal_in : register(t3);
@@ -63,7 +63,14 @@ float2 virtual_motion(uint2 texel, float hardware_depth, float distance, float2 
     return all(isfinite(motion)) ? motion : primary;
 }
 
-Texture2D<float> scene_depth_in : register(t4);
+Texture2D<uint2> glass_in : register(t4);
+
+// Match the inverted-depth test in glass.rs. A null glass SRV reads zero.
+float reflector_depth(uint2 at, float scene) {
+    uint2 layer = glass_in.Load(int3(at, 0));
+    float pane = asfloat(layer.y);
+    return (layer.x & 0xffffff) == 0 || !(pane > 0.0) || pane < scene * 0.999 ? scene : pane;
+}
 // Three words a texel of the reflection trace's hits (read only).
 RWByteAddressBuffer hit_words : register(u1);
 // `object_motion.rs`: the count, then each instance's transform now and at the upscaling before.
@@ -148,7 +155,9 @@ float neighbourhood_distance(uint2 texel, uint2 local, float hardware_depth, flo
     float sum = 0.0;
     uint count = 0;
     uint far = 0;
+    [loop]
     for (int dy = -2; dy <= 2; ++dy) {
+        [unroll]
         for (int dx = -2; dx <= 2; ++dx) {
             uint lx = uint(int(local.x) + dx);
             uint ly = uint(int(local.y) + dy);
@@ -193,8 +202,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 id : SV_D
     if (in_bounds) {
         float2 primary = motion_in.Load(int3(id.xy, 0));
         primary = all(isfinite(primary)) ? primary : 0.0;
-        depth = depth_in.Load(int3(id.xy, 0));
         float scene_depth = scene_depth_in.Load(int3(id.xy, 0));
+        depth = reflector_depth(id.xy, scene_depth);
         is_glass = scene_depth != depth;
         // On glass, `primary` is the room behind the pane; reproject the pane itself as the surface fallback.
         surface_mv = is_glass ? virtual_motion(id.xy, depth, 1e-4, primary, 0.0) : primary;
@@ -203,48 +212,44 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 id : SV_D
         // surface motion.
         surface = rough_range.y > rough_range.x
             ? saturate((normal.w - rough_range.x) / (rough_range.y - rough_range.x)) : (normal.w >= rough_range.x ? 1.0 : 0.0);
-        if (surface < 1.0) {
+        // Sky has zero roughness but no normal. Its hit needs reprojection, not filtering.
+        if (surface < 1.0 && !(dot(normal.xyz, normal.xyz) < 0.5)) {
             InterlockedOr(tile_has_specular, 1u);
         }
     }
     GroupMemoryBarrierWithGroupSync();
 
-    // Matte and sky 8x8 tiles skip the 12x12 hit-distance/depth/normal halo load completely.
-    if (tile_has_specular == 0u) {
-        if (in_bounds) {
-            motion_out[id.xy] = surface_mv;
-        }
-        return;
-    }
-
-    // Matte lanes can still contribute to a reflective neighbour's 5x5 filter.
     uint2 center = gtid.xy + 2u;
-    float distance = in_bounds ? hit_distance_in.Load(int3(id.xy, 0)) : 0.0;
-    sm_d[center.y][center.x] = distance;
-    sm_z[center.y][center.x] = distance > 0.05 ? depth_scale / (depth + depth_bias) : 0.0;
-    sm_n[center.y][center.x] = distance > 0.05 ? normal.xyz : 0.0;
-    int2 tile_base = int2(gid.xy) * 8 - 2;
-    for (uint idx = flat; idx < 80u; idx += 64u) {
-        uint ty = idx < 48u ? idx / 12u + (idx >= 24u ? 8u : 0u) : 2u + (idx - 48u) / 4u;
-        uint tx = idx < 48u ? idx % 12u : (idx % 4u) + ((idx & 2u) != 0u ? 8u : 0u);
-        int2 at = tile_base + int2(tx, ty);
-        if (at.x >= 0 && at.y >= 0 && at.x < int(size.x) && at.y < int(size.y)) {
-            float d = hit_distance_in.Load(int3(at, 0));
-            sm_d[ty][tx] = d;
-            if (d > 0.05) {
-                sm_z[ty][tx] = depth_scale / (depth_in.Load(int3(at, 0)) + depth_bias);
-                sm_n[ty][tx] = normal_in.Load(int3(at, 0)).xyz;
+    float distance = in_bounds && (surface < 1.0 || tile_has_specular != 0u) ? hit_distance_in.Load(int3(id.xy, 0)) : 0.0;
+    // Matte lanes can still contribute to a reflective neighbour's 5x5 filter.
+    if (tile_has_specular != 0u) {
+        sm_d[center.y][center.x] = distance;
+        sm_z[center.y][center.x] = distance > 0.05 ? depth_scale / (depth + depth_bias) : 0.0;
+        sm_n[center.y][center.x] = distance > 0.05 ? normal.xyz : 0.0;
+        int2 tile_base = int2(gid.xy) * 8 - 2;
+        for (uint idx = flat; idx < 80u; idx += 64u) {
+            uint ty = idx < 48u ? idx / 12u + (idx >= 24u ? 8u : 0u) : 2u + (idx - 48u) / 4u;
+            uint tx = idx < 48u ? idx % 12u : (idx % 4u) + ((idx & 2u) != 0u ? 8u : 0u);
+            int2 at = tile_base + int2(tx, ty);
+            if (at.x >= 0 && at.y >= 0 && at.x < int(size.x) && at.y < int(size.y)) {
+                float d = hit_distance_in.Load(int3(at, 0));
+                sm_d[ty][tx] = d;
+                if (d > 0.05) {
+                    float scene = scene_depth_in.Load(int3(at, 0));
+                    sm_z[ty][tx] = depth_scale / (reflector_depth(at, scene) + depth_bias);
+                    sm_n[ty][tx] = normal_in.Load(int3(at, 0)).xyz;
+                } else {
+                    sm_z[ty][tx] = 0.0;
+                    sm_n[ty][tx] = 0.0;
+                }
             } else {
+                sm_d[ty][tx] = 0.0;
                 sm_z[ty][tx] = 0.0;
                 sm_n[ty][tx] = 0.0;
             }
-        } else {
-            sm_d[ty][tx] = 0.0;
-            sm_z[ty][tx] = 0.0;
-            sm_n[ty][tx] = 0.0;
         }
+        GroupMemoryBarrierWithGroupSync();
     }
-    GroupMemoryBarrierWithGroupSync();
 
     if (!in_bounds) {
         return;
@@ -253,7 +258,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 id : SV_D
         motion_out[id.xy] = surface_mv;
         return;
     }
-    distance = neighbourhood_distance(id.xy, center, depth, normal.xyz, distance);
+    if (tile_has_specular != 0u) {
+        distance = neighbourhood_distance(id.xy, center, depth, normal.xyz, distance);
+    }
     float3 moved = reflected_object_motion(id.xy, depth, distance, normal.xyz, is_glass);
     motion_out[id.xy] = lerp(virtual_motion(id.xy, depth, distance, surface_mv, moved), surface_mv, surface);
 }
@@ -306,14 +313,14 @@ fn constants(render: [u32; 2], current: &View, previous: &View, mvec_scale: [f32
 static TARGET: Mutex<Option<([u32; 2], ID3D12Resource)>> = Mutex::new(None);
 
 /// Records a render-size motion texture from inputs already in shader-resource state, with the
-/// converted normals and roughness (`normal_roughness`). `depth` is the reflecting surface's,
-/// `scene_depth` the upscale's; `object` the reflected objects' transforms. The returned texture
+/// converted normals and roughness (`normal_roughness`). The optional glass layer selects
+/// panes in front of the scene. `object` contains reflected objects' transforms. The returned texture
 /// is in [`convert::STATE`].
 #[allow(clippy::too_many_arguments)]
 pub(in crate::dlss) fn record(
     host: &HostList,
     render: [u32; 2],
-    depth: &ID3D12Resource,
+    glass: Option<&ID3D12Resource>,
     scene_depth: &ID3D12Resource,
     motion: &ID3D12Resource,
     hit_distance: &ID3D12Resource,
@@ -330,9 +337,8 @@ pub(in crate::dlss) fn record(
     }
     words[40..43].copy_from_slice(&object.eye_step.map(f32::to_bits));
     words[43] = object.texels;
-    let scene = input_formats(render, scene_depth, motion, hit_distance)?[0];
     let device = &crate::host::host().ok_or("no host device")?.device;
-    let inputs = input_formats(render, depth, motion, hit_distance)?;
+    let inputs = input_formats(render, scene_depth, motion, hit_distance)?;
     // SAFETY: the caller holds the converted normal texture.
     let normal = unsafe { normal_roughness.GetDesc() };
     if normal.Format != NORMAL_FORMAT || normal.Width != u64::from(render[0]) || normal.Height != render[1] {
@@ -349,7 +355,8 @@ pub(in crate::dlss) fn record(
             }
         }
     };
-    record_pass(host, device, render, &[inputs[0], inputs[1], inputs[2], (normal_roughness, NORMAL_FORMAT), scene], &[&output], &words,
+    let [depth, motion, hit] = inputs.map(|(t, f)| (Some(t), f));
+    record_pass(host, device, render, &[depth, motion, hit, (Some(normal_roughness), NORMAL_FORMAT), (glass, DXGI_FORMAT_R32G32_UINT)], &[&output], &words,
         Some([object.words, object.pairs]))?;
     Ok(output)
 }
@@ -395,7 +402,7 @@ fn record_pass(
     host: &HostList,
     device: &ID3D12Device,
     render: [u32; 2],
-    inputs: &[(&ID3D12Resource, DXGI_FORMAT)],
+    inputs: &[(Option<&ID3D12Resource>, DXGI_FORMAT)],
     outputs: &[&ID3D12Resource],
     words: &[u32],
     object: Option<[u64; 2]>,
@@ -403,7 +410,9 @@ fn record_pass(
     let pipeline = pipeline(device)?;
     encode(&host.list, device, pipeline, EncodePass { render, inputs, outputs, words, object })?;
     for (input, _) in inputs {
-        host.keep(*input);
+        if let Some(t) = input {
+            host.keep(*t);
+        }
     }
     for output in outputs {
         host.keep(*output);
@@ -420,11 +429,8 @@ impl Pipeline {
         unsafe {
             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)
                 .map_err(|e| format!("reflection motion root signature: {e}"))?;
-            let state: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
-                ..Default::default()
-            }).map_err(|e| format!("reflection motion pipeline: {e}"))?;
+            let state = crate::pipeline::host::embedded_compute(device, &root, bytes, "specular_motion")
+                .map_err(|e| format!("reflection motion pipeline: {e}"))?;
             Ok(Self { root, state })
         }
     }
@@ -432,7 +438,7 @@ impl Pipeline {
 
 struct EncodePass<'a> {
     render: [u32; 2],
-    inputs: &'a [(&'a ID3D12Resource, DXGI_FORMAT)],
+    inputs: &'a [(Option<&'a ID3D12Resource>, DXGI_FORMAT)],
     outputs: &'a [&'a ID3D12Resource],
     words: &'a [u32],
     object: Option<[u64; 2]>,

@@ -228,7 +228,8 @@ pub(super) fn effect(f: &Func) -> Effect {
 
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
-    pub(crate) fn optimise(&mut self, passes: u32) {
+    pub(crate) fn optimise(&mut self, passes: u32, pixel_guards: bool) {
+        let profile = if super::super::host_nvidia() { super::super::by_hash::current_hash() } else { 0 };
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
@@ -244,8 +245,58 @@ impl Module {
             }
         }
         if passes & DEAD != 0 {
-            self.drop_dead();
+            self.drop_dead(pixel_guards && passes & FOLD != 0);
+            if pixel_guards && passes & REUSE != 0 && matches!(profile, 0x19acd330dacc8f32 | 0xfb93cb23cbe58dc0) {
+                self.sink_pixel_inputs();
+            }
         }
+    }
+
+    // VODKA's stage-input sinking, restricted to constant pixel inputs
+    // used in one block. Never move an input across a phi edge.
+    fn sink_pixel_inputs(&mut self) {
+        let mut uses = vec![None; self.insts.len()];
+        for (b, block) in self.blocks.iter().enumerate() {
+            for &i in &block.body {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(n) = v {
+                        let (dest, _) = uses[n as usize].get_or_insert((b, i));
+                        if *dest != b { *dest = usize::MAX; }
+                    }
+                });
+            }
+        }
+        for block in &self.blocks {
+            let mut pin = |v| {
+                if let V::Inst(n) = v { uses[n as usize] = None; }
+            };
+            for &i in &block.phis { for_each_operand(&self.insts[i as usize].op, &mut pin); }
+            if let Some(Term::CondBr(v, ..)) = block.term { pin(v); }
+        }
+        let mut moved = HashMap::<u32, Vec<u32>>::new();
+        for (b, block) in self.blocks.iter_mut().enumerate() {
+            block.body.retain(|&i| {
+                if let Op::Call(f, args) = &self.insts[i as usize].op
+                    && self.funcs[*f as usize].name.starts_with("dx.op.loadInput.")
+                    && args.iter().all(|a| matches!(a, V::Const(_)))
+                    && let Some((dest, first)) = uses[i as usize]
+                    && dest != b && dest != usize::MAX
+                {
+                    moved.entry(first).or_default().push(i);
+                    return false;
+                }
+                true
+            });
+        }
+        for block in &mut self.blocks {
+            if !block.body.iter().any(|i| moved.contains_key(i)) { continue; }
+            let old = std::mem::take(&mut block.body);
+            for i in old {
+                if let Some(inputs) = moved.remove(&i) { block.body.extend(inputs); }
+                block.body.push(i);
+            }
+        }
+        debug_assert!(moved.is_empty());
     }
 
     /// Per function: what a call of it does.
@@ -992,17 +1043,18 @@ impl Module {
     /// [`DEAD`]: keeps the instructions with an effect, the branch
     /// conditions, and what they read, transitively; the rest leave their
     /// blocks. Blocks no branch reaches are emptied (they are not written).
-    fn drop_dead(&mut self) {
+    fn drop_dead(&mut self, pixel_guards: bool) {
         let effects = self.effects();
         let reached = self.reached();
-        let mut live = vec![false; self.insts.len()];
+        let mut live = vec![0u8; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
-        let mark = |live: &mut [bool], work: &mut Vec<u32>, v: V| {
-            if let V::Inst(i) = v
-                && !live[i as usize]
-            {
-                live[i as usize] = true;
-                work.push(i);
+        let mark = |live: &mut [u8], work: &mut Vec<u32>, v: V| {
+            if let V::Inst(i) = v {
+                let count = &mut live[i as usize];
+                if *count == 0 {
+                    work.push(i);
+                }
+                *count = count.saturating_add(1);
             }
         };
         for (b, blk) in self.blocks.iter().enumerate() {
@@ -1023,10 +1075,13 @@ impl Module {
                 mark(&mut live, &mut work, v)
             });
         }
+        if pixel_guards {
+            self.share_guards(&mut live);
+        }
         for (b, blk) in self.blocks.iter_mut().enumerate() {
             if reached[b] {
-                blk.body.retain(|&i| live[i as usize]);
-                blk.phis.retain(|&i| live[i as usize]);
+                blk.body.retain(|&i| live[i as usize] != 0);
+                blk.phis.retain(|&i| live[i as usize] != 0);
             } else {
                 blk.body.clear();
                 blk.phis.clear();
@@ -1034,6 +1089,62 @@ impl Module {
         }
         self.drop_unused_functions();
         self.drop_unused_tables();
+    }
+
+    // Masked writes often repeat select(a, select(b, x, y), y) for many registers.
+    // Share select(a, b, false) within a block. A bitwise AND could expose poison
+    // from b when a is false. The symmetric case shares select(a, true, b).
+    fn share_guards(&mut self, live: &mut [u8]) {
+        let (yes, no) = (self.bool(true), self.bool(false));
+        let flag = self.type_of(yes);
+        let mut local = vec![usize::MAX; live.len()];
+        let mut groups = HashMap::new();
+        let mut insert = HashMap::new();
+        for (id, block) in self.blocks.iter_mut().enumerate() {
+            groups.clear();
+            'outer: for &i in &block.body {
+                let Op::Select(a, t, f) = self.insts[i as usize].op else { continue };
+                if live[i as usize] == 0 || self.insts[i as usize].ty != flag { continue; }
+                for (arm, other, inverted) in [(t, f, false), (f, t, true)] {
+                    let V::Inst(inner) = arm else { continue };
+                    if local[inner as usize] != id { continue; }
+                    let Op::Select(b, x, y) = self.insts[inner as usize].op else { continue };
+                    if other != (if inverted { x } else { y }) { continue; }
+                    groups.entry((a, b, inverted)).or_insert_with(Vec::new).push((i, inner, x, y));
+                    continue 'outer;
+                }
+                if live[i as usize] == 1 {
+                    local[i as usize] = id;
+                }
+            }
+            insert.clear();
+            for (&(a, b, inverted), group) in &groups {
+                if group.len() < 2 { continue; }
+                let (first, guard, _, _) = group[0];
+                // Move the recycled instruction to the first outer select, where
+                // both conditions dominate it.
+                insert.insert(first, guard);
+                let condition = if inverted { Op::Select(a, yes, b) } else { Op::Select(a, b, no) };
+                self.insts[guard as usize].op = condition;
+                for &(i, inner, x, y) in group {
+                    live[inner as usize] = 0;
+                    self.insts[i as usize].op = Op::Select(V::Inst(guard), x, y);
+                }
+            }
+            if !insert.is_empty() {
+                let old = std::mem::take(&mut block.body);
+                block.body.reserve(old.len());
+                for i in old {
+                    if let Some(&guard) = insert.get(&i) {
+                        block.body.push(guard);
+                        live[guard as usize] = 1;
+                    }
+                    if live[i as usize] != 0 {
+                        block.body.push(i);
+                    }
+                }
+            }
+        }
     }
 
     /// See [`Usage`]: over the blocks reached from the entry.
@@ -1191,5 +1302,79 @@ impl Module {
                 *f = new[*f as usize];
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    #[test]
+    fn pixel_input_sinks_only_to_a_single_consumer_block() {
+        let mut m = Module::default();
+        let a = m.new_block();
+        let b = m.new_block();
+        let ty = m.int(32);
+        let sig = m.func_ty(ty, vec![ty]);
+        let f = m.function("dx.op.loadInput.i32", sig, Some(Attr::ReadNone), false);
+        let k = m.i32(0);
+        let input = m.call(a, f, vec![k]);
+        let shared = m.call(a, f, vec![k]);
+        let dynamic = m.call(a, f, vec![shared]);
+        let first = m.bin(b, Bin::Add, shared, dynamic);
+        let second = m.bin(b, Bin::Add, first, input);
+        m.sink_pixel_inputs();
+        let ids = |b: usize| m.blocks[b].body.iter().map(|&i| V::Inst(i)).collect::<Vec<_>>();
+        assert_eq!(ids(a), [shared, dynamic]);
+        assert_eq!(ids(b), [first, input, second]);
+    }
+
+    #[test]
+    fn shared_guards_keep_both_truth_tables_and_dominate_their_uses() {
+        for inverted in [false, true] {
+            let mut m = Module::default();
+            let block = m.new_block();
+            let (yes, no) = (m.bool(true), m.bool(false));
+            let b = m.cmp(block, pred::EQ, yes, no);
+            let left = m.select(block, b, yes, no);
+            // The second condition can first be available after the inner select.
+            let a = m.cmp(block, pred::EQ, no, yes);
+            let right = m.select(block, b, no, yes);
+            let (x, y) = if inverted {
+                (m.select(block, a, yes, left), m.select(block, a, no, right))
+            } else {
+                (m.select(block, a, left, no), m.select(block, a, right, yes))
+            };
+            let before = m.blocks[block].body.clone();
+            let mut live = vec![1; m.insts.len()];
+            m.share_guards(&mut live);
+            assert_eq!(m.blocks[block].body.len(), before.len() - 1);
+            for av in [false, true] {
+                for bv in [false, true] {
+                    let mut values = HashMap::from([(yes, true), (no, false), (a, av), (b, bv)]);
+                    for &i in &m.blocks[block].body {
+                        if let Op::Select(c, t, f) = m.insts[i as usize].op {
+                            let v = if values[&c] { values[&t] } else { values[&f] };
+                            values.insert(V::Inst(i), v);
+                        }
+                    }
+                    let expected = if inverted { av || bv } else { av && bv };
+                    assert_eq!((values[&x], values[&y]), (expected, !expected));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_inner_values_are_never_recycled() {
+        let mut m = Module::default();
+        let block = m.new_block();
+        let (yes, no) = (m.bool(true), m.bool(false));
+        let shared = m.select(block, yes, yes, no);
+        m.select(block, no, shared, no);
+        m.select(block, no, shared, no);
+        let original = m.blocks[block].body.clone();
+        m.share_guards(&mut [2, 1, 1]);
+        assert_eq!(m.blocks[block].body, original);
     }
 }

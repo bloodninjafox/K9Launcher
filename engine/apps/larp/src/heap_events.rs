@@ -183,16 +183,29 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
         return original(address, len);
     }
     if let Some((t, image)) = TABLE.get() {
-        if len > 0 {
-            heapfeed::written(address, len, Event::WriteBack);
-        }
         let f = &t.frame_heaps;
+        let mut announced = false;
         for (i, &heap) in f.written_back.iter().enumerate() {
             // SAFETY: the title's global, eight bytes per heap.
             let base: usize = unsafe { global(image + f.base + size_of::<u64>() * heap) };
             if base != 0 && base == address {
+                // Only this job writes at the frame base. Keep ordinary
+                // cache write-backs on the snapshot path.
+                if !announced && len != 0 {
+                    // SAFETY: the same heap's size and slot count, one u32 each.
+                    let (size, slots) = unsafe {
+                        (global::<u32>(image + f.sizes + 4 * heap), global::<u32>(image + f.counts + 4 * heap))
+                    };
+                    if len <= size as usize && (2..=f.buffer_slots).contains(&(slots as usize)) {
+                        heapfeed::frame_written(address, len);
+                        announced = true;
+                    }
+                }
                 MARKS.job_wrote(i, base, address + len);
             }
+        }
+        if !announced && len != 0 {
+            heapfeed::written(address, len, Event::WriteBack);
         }
     }
     original(address, len)

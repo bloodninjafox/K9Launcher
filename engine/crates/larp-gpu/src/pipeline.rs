@@ -58,6 +58,8 @@ pub(crate) struct ComputeHead {
 /// same bytes.
 pub(crate) struct Shader {
     pub(crate) stage: &'static str,
+    /// A pipeline retained for actual use referenced this shader during warm-up.
+    requested: std::sync::atomic::AtomicBool,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: Arc<[u8]>,
@@ -74,6 +76,77 @@ impl std::fmt::Debug for Shader {
 
 /// Every container seen, by full content hash.
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+
+// A byte per sorted shader, followed by a checksum bound to the exact shader set.
+// A missing, stale or interrupted write must leave the normal world sweep intact.
+fn previous_usage<'a>(record: &'a [u8], set: &blake3::Hash, count: usize) -> Option<&'a [u8]> {
+    if record.len() != count + 32 { return None; }
+    let (usage, check) = record.split_at(count);
+    (usage.contains(&1) && blake3::keyed_hash(set.as_bytes(), usage).as_bytes() == check).then_some(usage)
+}
+
+#[test]
+fn warm_shader_history_requires_the_same_set_and_complete_record() {
+    let set = blake3::hash(b"scene");
+    let mut history = vec![1, 0, 1];
+    let check = blake3::keyed_hash(set.as_bytes(), &history);
+    history.extend_from_slice(check.as_bytes());
+    assert_eq!(previous_usage(&history, &set, 3), Some([1, 0, 1].as_slice()));
+    assert!(previous_usage(&history, &blake3::hash(b"changed"), 3).is_none());
+    assert!(previous_usage(&history[..34], &set, 3).is_none());
+    history[1] = 1;
+    assert!(previous_usage(&history, &set, 3).is_none());
+}
+
+/// Snapshot under the table lock. All disk IO and releases run on the progress worker.
+fn release_cold_graphics(early: bool) {
+    if !crate::shader_bytes::enabled() || crate::shader_cache::counts().0 == 0 {
+        return;
+    }
+    let mut shaders: Vec<_> = SHADERS.lock().unwrap_or_else(|e| e.into_inner())
+        .iter().flat_map(|table| table.iter()).filter(|(_, s)| s.stage != "compute")
+        .map(|(&hash, s)| (hash, s.clone())).collect();
+    shaders.sort_unstable_by_key(|(hash, _)| *hash);
+    let mut digest = blake3::Hasher::new();
+    for (hash, _) in &shaders { digest.update(hash); }
+    let set = digest.finalize();
+    let path = blobs::dir().map(|dir| dir.join("graphics-usage-v1.bin"));
+    let record = path.as_ref().and_then(|p| {
+        use std::io::Read;
+        let mut record = Vec::new();
+        std::fs::File::open(p).ok()?.take(shaders.len() as u64 + 33).read_to_end(&mut record).ok()?;
+        Some(record)
+    }).unwrap_or_default();
+    let prior = previous_usage(&record, &set, shaders.len());
+    if early && prior.is_none() { return; }
+    if !early && let Some(path) = path {
+        let mut usage: Vec<_> = shaders.iter().map(|(_, s)| u8::from(s.requested.load(std::sync::atomic::Ordering::Relaxed))).collect();
+        if usage.contains(&1) && prior != Some(usage.as_slice()) {
+            let check = blake3::keyed_hash(set.as_bytes(), &usage);
+            usage.extend_from_slice(check.as_bytes());
+            if let Err(e) = std::fs::write(path, usage) {
+                tracing::debug!(%e, "could not save shader usage");
+            }
+        }
+    }
+    let (mut released, mut released_bytes) = (0usize, 0usize);
+    for (i, (_, shader)) in shaders.into_iter().enumerate() {
+        if (early && prior.is_some_and(|usage| usage[i] != 0)) || shader.requested.load(std::sync::atomic::Ordering::Relaxed) {
+            continue;
+        }
+        for slot in [&shader.translated, &shader.quad] {
+            if let Some(t) = slot.get().and_then(Option::as_ref)
+                && !t.replaced
+                && let Some(packed) = &t.packed_dxil
+                && let Some(bytes) = packed.release()
+            {
+                released += 1;
+                released_bytes += bytes;
+            }
+        }
+    }
+    tracing::info!(target: "larp_gpu::hostmem", released, released_bytes, early, "released cold graphics shader bytecode");
+}
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the original length of their host code.
@@ -107,6 +180,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             Arc::new(Shader {
                 stage,
+                requested: Default::default(),
                 hash: full.to_hex()[..16].to_owned(),
                 container: Arc::from(bytes),
                 translated: OnceLock::new(),
@@ -183,7 +257,7 @@ impl Translated {
             return bytes.map(crate::shader_bytes::owned)
                 .ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL));
         }
-        crate::shader_bytes::open(&self.host.dxil, self.packed_dxil.as_ref())
+        crate::shader_bytes::open(&self.host.dxil, self.packed_dxil.as_ref(), &shader.container)
     }
 }
 
@@ -306,7 +380,7 @@ impl Shader {
                     if self.stage == "compute" && crate::shader_bytes::enabled() {
                         t.compute_code = Some(Box::new(ComputeCode::new(std::mem::take(&mut t.host.dxil))));
                     } else {
-                        t.packed_dxil = crate::shader_bytes::pack(&mut t.host.dxil);
+                        t.packed_dxil = crate::shader_bytes::pack(&mut t.host.dxil, false);
                     }
                 }
                 done.ok()
@@ -350,7 +424,7 @@ impl Shader {
                         );
                         #[cfg(feature = "diagnostics")]
                         crate::draw::quad_variant_translated(first, stores);
-                        t.packed_dxil = crate::shader_bytes::pack(&mut t.host.dxil);
+                        t.packed_dxil = crate::shader_bytes::pack(&mut t.host.dxil, true);
                         Some(t)
                     }
                     Err(e) => {
@@ -444,6 +518,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
+        requested: Default::default(),
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
         container: Arc::from([]),

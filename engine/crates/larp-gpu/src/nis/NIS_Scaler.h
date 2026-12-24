@@ -256,7 +256,7 @@ NVF getY(NVF3 rgba)
 #if NIS_HDR_MODE == NIS_HDR_MODE_PQ
     return NVF(0.262f) * rgba.x + NVF(0.678f) * rgba.y + NVF(0.0593f) * rgba.z;
 #elif NIS_HDR_MODE == NIS_HDR_MODE_LINEAR
-    return sqrt(NVF(0.2126f) * rgba.x + NVF(0.7152f) * rgba.y + NVF(0.0722f) * rgba.z) * kHDRCompressionFactor;
+    return sqrt(max(0.0f, NVF(0.2126f) * rgba.x + NVF(0.7152f) * rgba.y + NVF(0.0722f) * rgba.z)) * kHDRCompressionFactor;
 #else
     return NVF(0.2126f) * rgba.x + NVF(0.7152f) * rgba.y + NVF(0.0722f) * rgba.z;
 #endif
@@ -946,7 +946,12 @@ void NVSharpen(NVU2 blockIdx, NVU threadIdx)
                 shPixelsY[pos.y + dy][pos.x + dx] = NVTEX_SAMPLE(in_texture_y, samplerLinearClamp, NVF2(tx, ty));
 #else
                 const NVF4 px = NVTEX_SAMPLE(in_texture, samplerLinearClamp, NVF2(tx, ty));
+#if NIS_HDR_MODE == NIS_HDR_MODE_LINEAR
+                // A single bad channel would contaminate the entire 5x5 filter.
+                shPixelsY[pos.y + dy][pos.x + dx] = all(isfinite(px.xyz)) ? getY(px.xyz) : 0.0f;
+#else
                 shPixelsY[pos.y + dy][pos.x + dx] = getY(px.xyz);
+#endif
 #endif
             }
         }
@@ -1005,9 +1010,16 @@ void NVSharpen(NVU2 blockIdx, NVU threadIdx)
             newY = max(newY, 0.0f);
             const NVF oldY = p[2][2];
             const NVF corr = (newY * newY + kEps) / (oldY * oldY + kEps);
-            op.x *= corr;
-            op.y *= corr;
-            op.z *= corr;
+            // Keep HDR highlights and alpha, and avoid a half-float overflow on store.
+            if (!all(isfinite(op.xyz))) {
+                NVF2 stepX = NVF2(kSrcNormX, 0.0f);
+                NVF3 left = NVTEX_SAMPLE(in_texture, samplerLinearClamp, coord - stepX).xyz;
+                NVF3 right = NVTEX_SAMPLE(in_texture, samplerLinearClamp, coord + stepX).xyz;
+                op.xyz = all(isfinite(left)) ? left : (all(isfinite(right)) ? right : NVF3(0.0f, 0.0f, 0.0f));
+            } else if (isfinite(corr)) {
+                op.xyz *= corr;
+            }
+            op.xyz = clamp(op.xyz, 0.0f, 65504.0f);
 #else
             op.x += usmY;
             op.y += usmY;

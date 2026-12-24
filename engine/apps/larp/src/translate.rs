@@ -167,6 +167,41 @@ struct Checks {
     host: Option<(Host, emit::HostShader)>,
 }
 
+// Vodka Continued fc639879. Only auto-discovery in the known game layout
+// can skip texture databases. Explicit paths and custom archives stay exhaustive.
+fn stock_textures(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ttpf"))
+        && path.ancestors().skip(1).any(|dir| dir.ends_with("data/ttdb"))
+}
+
+fn shader_inputs(root: &Path) -> Option<Vec<PathBuf>> {
+    let main = root.join("game_scarlett_master.exe");
+    let archive = root.join("shaders.rpf");
+    if !archive.is_file() {
+        return None;
+    }
+    let hash = blake3::hash(&std::fs::read(&main).ok()?);
+    larp_game::identify(&hash.to_hex())?;
+    let mut inputs = vec![main, archive];
+    for entry in std::fs::read_dir(root).ok()? {
+        let file = entry.ok()?;
+        if !file.file_type().ok()?.is_symlink() && !inputs[..2].contains(&file.path()) {
+            inputs.push(file.path());
+        }
+    }
+    inputs[2..].sort_by_key(|p| !p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dll")));
+    Some(inputs)
+}
+
+#[test]
+fn custom_archives_and_shaders_remain_scan_inputs() {
+    assert!(stock_textures(Path::new("pack/core/data/ttdb/maps/map.TTPF")));
+    assert!(!stock_textures(Path::new("custom/other.ttpf")));
+    assert!(!stock_textures(Path::new("data/ttdb/extra.rpf")));
+    assert!(!stock_textures(Path::new("data/ttdb/shader.dll")));
+    assert!(shader_inputs(Path::new("missing-game")).is_none());
+}
+
 pub fn run(
     paths: Vec<PathBuf>,
     validate: bool,
@@ -174,7 +209,13 @@ pub fn run(
     list: bool,
     jobs: Option<usize>,
 ) -> Result<()> {
-    let paths = crate::default_paths(paths)?;
+    let automatic = paths.is_empty();
+    let mut paths = crate::default_paths(paths)?;
+    let mut known_layout = false;
+    if automatic && let [root] = &paths[..] && let Some(inputs) = shader_inputs(root) {
+        paths = inputs;
+        known_layout = true;
+    }
     // As the layer does, with our replacements (`shader_replace`).
     shader_replace::open().map_err(anyhow::Error::msg)?;
     // `LARP_HOST_MAX_WAVE=32`: translate as for a host whose waves have
@@ -203,7 +244,9 @@ pub fn run(
             .into_iter()
             .filter_map(Result::ok)
         {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+            if !entry.file_type().is_file() || (known_layout && stock_textures(entry.path()))
+                || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE
+            {
                 continue;
             }
             let Ok(data) = std::fs::read(entry.path()) else {

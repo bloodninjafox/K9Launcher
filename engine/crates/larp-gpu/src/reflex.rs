@@ -235,20 +235,29 @@ fn give() {
                 low_latency: u8::from(on),
                 boost: u8::from(boost),
                 minimum_interval_us: 0,
-                use_markers: 1,
-                use_min_queue_time: 0,
+                // The title submits on a separate thread. Account for overlapping
+                // submissions in Boost without relying on cross-thread marker timing.
+                use_markers: u8::from(!boost || std::env::var("LARP_REFLEX_MARKER_OPT").is_ok_and(|v| v == "1")),
+                use_min_queue_time: u8::from(boost && !std::env::var("LARP_REFLEX_MIN_QUEUE").is_ok_and(|v| v == "0")),
                 reserved: [0; 30],
             };
             // SAFETY: the host device and a structure of the version it
             // names. The mode is the device's: a swap chain made later
             // takes it.
-            let status = unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) };
+            let mut status = unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) };
+            if status != 0 && mode.use_min_queue_time != 0 {
+                // Older drivers can reject a nonzero field in previously reserved space.
+                mode.use_min_queue_time = 0;
+                mode.use_markers = 1;
+                // SAFETY: same device and version as the first call.
+                status = unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) };
+            }
             if status != 0 {
                 tracing::warn!(status, "Reflex: NvAPI_D3D_SetSleepMode refused the low latency mode (status -3: the driver has none)");
                 false
             } else if on {
                 tracing::info!(
-                    boost,
+                    target: "larp_gpu::performance", boost, markers = mode.use_markers, min_queue = mode.use_min_queue_time,
                     "Reflex: low latency mode on; the update thread sleeps before each game tick for as long as the driver says"
                 );
                 true

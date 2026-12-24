@@ -31,11 +31,6 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     let shaders = cfg.cache_subdir("shaders")?;
-    if std::env::var("LARP_WARM_ONLY").ok().as_deref() == Some("1") {
-        let n = files_under(&shaders);
-        println!("{n} shaders in the cache, file {n} of {n}");
-        let _ = std::io::Write::flush(&mut std::io::stdout());
-    }
     larp_hle::modules::d3d12x::use_shader_cache(shaders);
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
@@ -140,6 +135,7 @@ pub fn run(
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
+    crate::hooks::packed_vector_load(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -243,22 +239,6 @@ fn redraw_key_prompts(image: &larp_loader::LoadedImage, hash: &str) {
         },
         Err(refused) => println!("prompts        gamepad pictures: {refused}"),
     }
-}
-
-fn files_under(dir: &Path) -> u64 {
-    let mut n = 0u64;
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(dir) else { continue };
-        for entry in rd.flatten() {
-            match entry.file_type() {
-                Ok(kind) if kind.is_dir() => stack.push(entry.path()),
-                Ok(_) => n += 1,
-                Err(_) => {}
-            }
-        }
-    }
-    n
 }
 
 /// The title's calls into the console's ray-tracing structure builder

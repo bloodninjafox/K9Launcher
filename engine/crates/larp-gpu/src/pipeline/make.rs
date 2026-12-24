@@ -31,7 +31,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-/// Whether startup should queue the quad-mask variant of a listed pipeline.
+/// Whether a listed base needs priority warming for an observed quad-mask draw.
 /// Only a graphics pipeline whose own key a previous draw masked.
 fn warm_quad_variant(has_graphics: bool, key: &str, used: &HashSet<String>) -> bool {
     has_graphics && used.contains(key)
@@ -58,6 +58,8 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
+    /// A mandatory draw already exhausted the extended wait for this PSO.
+    timed_out: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -84,6 +86,7 @@ impl Pending {
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            timed_out: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: None,
@@ -102,6 +105,7 @@ impl Pending {
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            timed_out: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: Some(base.clone()),
@@ -144,6 +148,8 @@ impl Pending {
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
         let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let timed = (!warming && self.graphics.is_some() && self.base.is_none() && !setting_up())
+            .then(Instant::now);
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -163,6 +169,7 @@ impl Pending {
             }
             made = host();
         }
+        let creation = timed.map(|t| t.elapsed());
         let compute = made.is_some() && self.computes();
         let keep = made.is_none() || compute || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -174,6 +181,11 @@ impl Pending {
             asked
         };
         if keep {
+            if !compute && made.is_some() {
+                for shader in &self.shaders {
+                    shader.requested.store(true, Ordering::Relaxed);
+                }
+            }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             let _ = self.made.set(made.map(Box::new));
@@ -185,6 +197,15 @@ impl Pending {
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
+        }
+        // A prefetch can occupy a driver worker for seconds without a draw waiting on it.
+        // Rank it for the next launch only after publishing the PSO and waking waiters.
+        if let Some(cost) = creation
+            && cost >= Duration::from_millis(30)
+            && self.made.get().is_some_and(Option::is_some)
+        {
+            super::blobs::note_setup(self.key(), cost);
+            tracing::debug!(key = %self.key(), us = cost.as_micros() as u64, "slow gameplay pipeline creation");
         }
         #[cfg(feature = "diagnostics")]
         if let Some((count, first, last)) = self.dropped.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -335,20 +356,22 @@ pub(crate) fn ready(p: &Arc<Pending>, indirect: bool) -> Option<&HostPipeline> {
             // (hair, the sky caches) is issued there and not again.
             wait_for(p, frame);
         } else if waits_for_all() {
-            // A compile met while playing. Waiting it out on the recording
-            // thread holds the picture for the driver's whole compile
-            // (about 2 s, the present gaps). The worker keeps making it;
-            // this draw is dropped until a later frame finds it made.
-            // The once-only caches are the frames [`setting_up`]
-            // still holds.
-            if waits_in_play(p.base.is_some(), p.lasting()) {
+            // A quad variant can draw with its base. A missing base would
+            // discard the command, including every mesh in an indirect batch.
+            let lasting = p.lasting();
+            if p.timed_out.load(Ordering::Relaxed) {
+                // Repeated waits cannot accelerate a driver call already in flight.
+                wait_in_budget(p, frame, RETRY_WAIT);
+            } else if waits_in_play(p.base.is_some(), lasting) {
                 let began = Instant::now();
                 late_play_wait(p, frame);
                 if p.graphics.is_some() && p.base.is_none() {
                     // A slow cache hit can spend the time needed by the next
                     // draw. Keep those pipelines as well as the actual misses.
-                    if p.made.get().is_none() || began.elapsed() >= Duration::from_millis(1) {
-                        super::blobs::note_late(p.key());
+                    let missed = p.made.get().is_none();
+                    let waited = began.elapsed();
+                    if missed || waited >= Duration::from_millis(1) {
+                        super::blobs::note_late(p.key(), missed, waited);
                     }
                     if p.made.get().is_none() && p.warmed.load(Ordering::Relaxed) {
                         let began = Instant::now();
@@ -359,6 +382,16 @@ pub(crate) fn ready(p: &Arc<Pending>, indirect: bool) -> Option<&HostPipeline> {
                                 us = began.elapsed().as_micros() as u64, "cached graphics pipeline ready in reserve");
                         }
                     }
+                }
+                if p.base.is_none() && p.made.get().is_none() {
+                    bump(p);
+                    wait_in_budget(p, frame, recovery_limit(lasting));
+                    if !lasting && p.made.get().is_none() {
+                        p.timed_out.store(true, Ordering::Relaxed);
+                    }
+                    tracing::info!(target: "larp_gpu::performance", frame, indirect, key = %p.key(),
+                        us = began.elapsed().as_micros() as u64, ready = p.made.get().is_some_and(Option::is_some),
+                        "required pipeline recovery");
                 }
             }
         } else {
@@ -394,6 +427,13 @@ const PLAY_WAIT: Duration = Duration::from_millis(16);
 // progress. Keep the last 4 ms for an indirect command's entire mesh batch.
 const CACHED_DRAW_WAIT: Duration = Duration::from_millis(20);
 const CACHED_INDIRECT_WAIT: Duration = Duration::from_millis(24);
+const RETRY_WAIT: Duration = Duration::from_millis(1);
+
+// Ordinary geometry is submitted again. Compute and one-shot bakes can
+// affect every later frame, so they keep the longer recovery window.
+fn recovery_limit(lasting: bool) -> Duration {
+    if lasting { WAIT_BUDGET } else { Duration::from_millis(50) }
+}
 
 /// Charge overlapping recording threads once for the time spent waiting.
 struct PlayBudget {
@@ -458,6 +498,7 @@ pub(crate) fn presented(frame: u64, world: bool) {
     {
         PLAYING.store(true, Ordering::Relaxed);
         crate::frame::mark_world_start(frame);
+        super::blobs::flush_graphics();
         tracing::info!(target: "larp_gpu::performance", frame, "world rendering settled, gameplay pipeline budget active");
     }
 }
@@ -486,6 +527,8 @@ fn late_play_wait(p: &Arc<Pending>, frame: u64) {
             ms = PLAY_WAIT.as_millis() as u64,
             cached_draw_ms = CACHED_DRAW_WAIT.as_millis() as u64,
             cached_indirect_ms = CACHED_INDIRECT_WAIT.as_millis() as u64,
+            graphics_limit_ms = recovery_limit(false).as_millis() as u64,
+            retry_ms = RETRY_WAIT.as_millis() as u64,
             "pipelines: shared gameplay wait limits"
         );
     });
@@ -650,6 +693,11 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
+    if waited >= Duration::from_millis(1) && !holding_input() && !p.computes()
+        && p.made.get().is_some_and(Option::is_some)
+    {
+        super::blobs::note_setup(p.key(), waited);
+    }
     let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(e) = episode.as_mut() {
         e.waits += 1;
@@ -1016,14 +1064,21 @@ fn finish_warm(made: u64) {
     std::process::exit(if made == 0 { 3 } else { 0 });
 }
 
-/// Rehydrate a released graphics PSO at first bind, while the list is still
-/// recording its other state. Never synchronously compile on the bind path.
+/// Promote even a queued or in-flight warm-up before it releases the PSO.
+/// Never synchronously compile on the bind path.
 pub(super) fn prefetch_bound(p: &Arc<Pending>, frame: u64) {
-    if p.graphics.is_some() && p.base.is_none() && p.made.get().is_none()
-        && p.warmed.load(Ordering::Relaxed) && workers()
+    if p.graphics.is_none() || p.base.is_some() || p.shaders.is_empty() {
+        return;
+    }
+    if p.made.get().is_none() && workers()
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     {
         start(p, REQUESTED);
+    }
+    // A warm driver cache can hide which PSOs the next cold run will need.
+    // First bind runs only once per title pipeline, including cache hits.
+    if !setting_up() {
+        super::blobs::note_late(p.key(), false, Duration::ZERO);
     }
 }
 
@@ -1057,24 +1112,49 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// second batch included, which the title itself creates only when its
 /// world loads.
 ///
-/// Prewarm a quad mask variant ([`Pending::quad_of`]) only for a pipeline
-/// key a previous draw asked for ([`warm_quad_variant`]). Sharing a render
-/// target with a fade is not enough: one run queued 13,723 variants that
-/// way, and the driver's background compile of those guesses held frames
-/// for a second or more after the host had already finished them. A first
-/// request for a new variant still goes through [`ready`].
+/// Warm all observed masks first. Queue a small extra batch of likely fades
+/// after the recorded work, favoring draws that have already caused a wait.
+/// Broad target matching once queued 13,723 variants and stalled play.
 fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         let list = super::created::list();
-        say_warm(&format!("{} pipelines known, {} to make", list.len(), list.len()));
         let containers = super::created::containers(&list);
+        // Report actual indexed containers without recursively counting loose cache files.
+        if warm_only() && !containers.is_empty() {
+            let n = containers.len();
+            say_warm(&format!("{n} shaders in the cache, file {n} of {n}"));
+        }
+        say_warm(&format!("{} pipelines known, {} to make", list.len(), list.len()));
         let with_variant = super::created::quads();
-        let late = super::blobs::late_graphics();
+        let (late, setup) = super::blobs::late_graphics();
         let mut retained = 0;
+        let mut retained_setup = 0;
+        let mut retained_bases = 0;
+        let mut warm = |p: &Arc<Pending>, masked_base: bool| {
+            let gameplay = late.contains(p.key());
+            let startup = setup.contains(p.key());
+            // A recorded fade needs the base PSO before its variant. Keep a
+            // bounded set resident even after its entry leaves the late list.
+            let base = masked_base && !gameplay && !startup && retained_bases < 768;
+            if (gameplay || startup || base) && !p.computes() && !p.shaders.is_empty()
+                && super::skipped_shader(&p.shaders).is_none()
+            {
+                // A real request keeps the PSO alive instead of just checking for its blob.
+                let _ = p.asked.compare_exchange(u64::MAX, 0, Ordering::Relaxed, Ordering::Relaxed);
+                start(p, REQUESTED);
+                retained += u64::from(gameplay);
+                retained_setup += u64::from(startup && !gameplay);
+                retained_bases += u64::from(base);
+            } else {
+                queue(p);
+            }
+        };
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
         let listed_count = list.len();
+        const MAX_FADE_GUESSES: usize = 128;
+        let mut fades = [Vec::new(), Vec::new()];
         for listed in list {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
@@ -1086,25 +1166,36 @@ fn listed() {
                 continue;
             };
             let p = shared(Pending::new(shaders, listed.graphics));
-            if p.graphics.is_some() && late.contains(p.key()) && super::skipped_shader(&p.shaders).is_none() {
-                p.asked.store(0, Ordering::Relaxed);
-                start(&p, REQUESTED);
-                tracing::debug!(target: "larp_gpu::pipeline::late", key = %p.key(), "requested before gameplay");
-                retained += 1;
-            } else {
-                queue(&p);
-            }
+            let masked = warm_quad_variant(p.graphics.is_some(), p.key(), &with_variant);
+            warm(&p, masked);
             queued += 1;
-            if warm_quad_variant(p.graphics.is_some(), p.key(), &with_variant) {
-                queue(&shared(Pending::quad_of(&p)));
+            if masked {
+                warm(&shared(Pending::quad_of(&p)), false);
                 variants += 1;
+            } else if let Some(g) = &p.graphics {
+                let stage = |name| listed.shaders.iter().any(|&(s, _)| s == name);
+                if g.fade_layout(stage("mesh"), stage("pixel")) {
+                    let recent = late.contains(p.key()) || setup.contains(p.key());
+                    let batch = &mut fades[usize::from(!recent)];
+                    if batch.len() < MAX_FADE_GUESSES {
+                        batch.push(p);
+                    }
+                }
             }
+        }
+        let mut extra = 0;
+        for p in fades.into_iter().flatten().take(MAX_FADE_GUESSES) {
+            queue(&shared(Pending::quad_of(&p)));
+            extra += 1;
         }
         tracing::info!(
             listed = listed_count,
+            extra_fade_variants = extra,
             queued,
             quad_mask_variants = variants,
             retained_late_graphics = retained,
+            retained_setup_graphics = retained_setup,
+            retained_mask_bases = retained_bases,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
@@ -1208,6 +1299,8 @@ fn progress() {
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64)> = None;
+        let mut release_cold = !std::env::var("LARP_RELEASE_COLD_DXIL").is_ok_and(|v| v == "0");
+        let mut try_history = true;
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let waiting = WAITING.load(Ordering::Relaxed);
@@ -1228,6 +1321,15 @@ fn progress() {
                     }
                 }
                 if !HOLD.load(Ordering::Relaxed) {
+                    if release_cold && since.elapsed() >= HOLD_EMPTY_LISTED {
+                        if crate::frame::world_progress().is_some() {
+                            release_cold = false;
+                            super::release_cold_graphics(false);
+                        } else if try_history && LISTED_QUEUED.load(Ordering::Relaxed) {
+                            try_history = false;
+                            super::release_cold_graphics(true);
+                        }
+                    }
                     batch_from = FINISHED.load(Ordering::Relaxed);
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
@@ -1517,7 +1619,7 @@ mod tests {
     use super::{SETUP_FOR, settled, warm_quad_variant};
 
     #[test]
-    fn a_quad_variant_is_warmed_only_when_that_pipeline_used_one() {
+    fn only_observed_masks_get_priority() {
         let used = ["used"].into_iter().map(str::to_owned).collect();
         assert!(warm_quad_variant(true, "used", &used));
         assert!(!warm_quad_variant(true, "same-targets-never-masked", &used));
@@ -1557,6 +1659,36 @@ mod tests {
         // A variant draws with its base meanwhile; one whose output lasts still waits.
         assert!(!waits_in_play(true, false));
         assert!(waits_in_play(true, true));
+    }
+
+    #[test]
+    fn repeated_driver_timeouts_cannot_spend_the_whole_frame() {
+        use super::{CACHED_INDIRECT_WAIT, PlayBudget, RETRY_WAIT, WAIT_BUDGET, recovery_limit};
+        let mut budget = PlayBudget::new();
+        let t = std::time::Instant::now();
+        let limit = recovery_limit(false);
+        assert_eq!(recovery_limit(true), WAIT_BUDGET);
+        assert_eq!(limit.as_millis(), 50);
+        assert_eq!(budget.take(1, t, CACHED_INDIRECT_WAIT), CACHED_INDIRECT_WAIT);
+        budget.finish(1, t + CACHED_INDIRECT_WAIT);
+        assert_eq!(budget.take(1, t + CACHED_INDIRECT_WAIT, limit), limit - CACHED_INDIRECT_WAIT);
+        budget.finish(1, t + limit);
+        assert!(budget.take(1, t + limit, limit).is_zero());
+        assert_eq!(budget.take(2, t + limit, RETRY_WAIT).as_millis(), 1);
+        assert!(budget.take(2, t + limit + RETRY_WAIT, RETRY_WAIT).is_zero());
+    }
+
+    #[test]
+    fn required_draws_can_recover_after_indirect_reserve_without_restarting_the_clock() {
+        use super::{CACHED_INDIRECT_WAIT, PlayBudget, WAIT_BUDGET};
+        let mut budget = PlayBudget::new();
+        let t = std::time::Instant::now();
+        assert_eq!(budget.take(7, t, CACHED_INDIRECT_WAIT), CACHED_INDIRECT_WAIT);
+        budget.finish(7, t + CACHED_INDIRECT_WAIT);
+        assert_eq!(budget.take(7, t + CACHED_INDIRECT_WAIT, WAIT_BUDGET), WAIT_BUDGET - CACHED_INDIRECT_WAIT);
+        assert!(budget.take(7, t + WAIT_BUDGET, WAIT_BUDGET).is_zero());
+        budget.finish(7, t + WAIT_BUDGET);
+        assert!(budget.take(7, t + WAIT_BUDGET, WAIT_BUDGET).is_zero());
     }
 
     #[test]

@@ -228,11 +228,7 @@ fn passes(device: &ID3D12Device) -> Option<(ID3D12RootSignature, [ID3D12Pipeline
             if root.is_none() {
                 root = device.CreateRootSignature::<ID3D12RootSignature>(0, &code).ok();
             }
-            stages.push(device.CreateComputePipelineState::<ID3D12PipelineState>(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(root.as_ref()?),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
-                ..Default::default()
-            }).ok()?);
+            stages.push(crate::pipeline::host::embedded_compute(device, root.as_ref()?, &code, entry).ok()?);
         }
     }
     Some((root?, stages.try_into().ok()?))

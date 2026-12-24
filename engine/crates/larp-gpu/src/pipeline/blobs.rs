@@ -37,8 +37,11 @@
 //!   ([`prepare_host`]); with its own cache a blob holds no driver data.
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
+//! - A small optional library accelerates repeat lookups for requested PSOs.
+//!   Loose blobs stay independent of the library and its driver support.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+mod hotlib;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -498,8 +501,10 @@ static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
 /// if there is one, else (or if the host refuses it) by `create(None)`,
 /// its blob then queued for the writer. Returned at once in every case.
 pub(crate) fn pipeline(
+    device: &ID3D12Device,
     name: &str,
     kind: &str,
+    load: impl FnOnce(&ID3D12PipelineLibrary, windows::core::PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     if WARMING.get().0 && kind != "compute" && on_disk(name) {
@@ -509,6 +514,12 @@ pub(crate) fn pipeline(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
+    // Speculative graphics jobs exist solely to populate the loose cache.
+    let hot = (!WARMING.get().0).then(|| hotlib::lookup(device, name)).flatten();
+    if let Some(entry) = &hot && let Some(pso) = entry.load(load) {
+        LOADED.fetch_add(1, Relaxed);
+        return Ok(pso);
+    }
     let (found, replace) = match read(name) {
         Found::Blob(blob) => {
             let created = Instant::now();
@@ -519,9 +530,23 @@ pub(crate) fn pipeline(
             };
             match made {
                 Ok(pso) => {
-                    COUNTS.with_blob[kind].add(created.elapsed());
+                    let driver = created.elapsed();
+                    COUNTS.with_blob[kind].add(driver);
+                    if kind != 0 && driver >= Duration::from_millis(30) {
+                        static SLOW: AtomicU64 = AtomicU64::new(0);
+                        let n = SLOW.fetch_add(1, Relaxed) + 1;
+                        if n.is_power_of_two() || !super::make::setting_up() {
+                            tracing::info!(target: "larp_gpu::performance", n, name,
+                                read_us = created.duration_since(began).as_micros() as u64,
+                                driver_us = driver.as_micros() as u64,
+                                "slow cached graphics pipeline creation");
+                        }
+                    }
                     COUNTS.blob_bytes[kind].fetch_add(bytes.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
+                    if let Some(entry) = &hot {
+                        entry.store(&pso, bytes.len(), kind == 0);
+                    }
                     crate::host::trail(|| {
                         format!(
                             "pipeline blobs: created {} from its blob in {:.1} ms",
@@ -587,7 +612,13 @@ pub(crate) fn pipeline(
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
     match blob {
-        Ok(blob) if !blob.is_empty() => queue(name, blob, replace),
+        Ok(blob) if !blob.is_empty() => {
+            let size = blob.len();
+            queue(name, blob, replace);
+            if let Some(entry) = &hot {
+                entry.store(&pso, size, kind == 0);
+            }
+        }
         Ok(_) => {
             COUNTS.blob_failed.fetch_add(1, Relaxed);
         }
@@ -600,25 +631,134 @@ pub(crate) fn pipeline(
     Ok(pso)
 }
 
-// Keep only graphics pipelines that delayed or missed a real draw resident
-// on the next run. Keeping every cached graphics pipeline costs many GB.
+// Retain a bounded working set, including real gameplay binds on warm runs.
+// Keeping every cached graphics pipeline costs many GB.
 const LATE_FILE: &str = "late-graphics.txt";
-const MAX_LATE: usize = 512;
-static LATE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+const MAX_LATE: usize = 1024;
+const MAX_SETUP: usize = 384;
+static LATE: OnceLock<Mutex<LateGraphics>> = OnceLock::new();
+static LATE_WRITES: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn late_graphics() -> HashSet<String> {
-    let Some(dir) = dir() else { return HashSet::new() };
-    let keys = late_keys(&std::fs::read_to_string(dir.join(LATE_FILE)).unwrap_or_default());
-    let _ = LATE.set(Mutex::new(keys.clone()));
-    keys
+#[derive(Default)]
+struct LateGraphics {
+    keys: VecDeque<String>,
+    setup_us: HashMap<String, u64>,
+    // Costs for resident keys survive eviction without using a second warmup slot.
+    resident_us: HashMap<String, u64>,
+    last_save: Option<Instant>,
+    dirty: bool,
+    queued: bool,
 }
 
-fn late_keys(text: &str) -> HashSet<String> {
-    text.lines()
-        .filter(|s| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()))
-        .take(MAX_LATE)
-        .map(str::to_owned)
-        .collect()
+impl LateGraphics {
+    fn remember(&mut self, key: &str, missed: bool) -> bool {
+        if let Some(i) = self.keys.iter().position(|k| k == key) {
+            if i + 1 == self.keys.len() {
+                return false;
+            }
+            let active = self.keys.remove(i).unwrap();
+            self.keys.push_back(active);
+            return true;
+        }
+        if self.keys.len() == MAX_LATE && !missed {
+            return false;
+        }
+        if let Some(entry) = self.setup_us.remove_entry(key) {
+            self.resident_us.insert(entry.0, entry.1);
+        }
+        if self.keys.len() == MAX_LATE {
+            let evicted = self.keys.pop_front().unwrap();
+            if let Some(us) = self.resident_us.remove(&evicted) {
+                self.remember_setup(&evicted, us);
+            }
+        }
+        self.keys.push_back(key.to_owned());
+        true
+    }
+
+    // Multiple lists can block on the same creation. Count only its longest wait.
+    fn remember_setup(&mut self, key: &str, us: u64) -> bool {
+        if us == 0 || self.setup_us.get(key).or_else(|| self.resident_us.get(key)).is_some_and(|&old| old >= us) {
+            return false;
+        }
+        if self.keys.iter().any(|k| k == key) {
+            self.resident_us.insert(key.to_owned(), us);
+            return true;
+        }
+        if self.setup_us.len() == MAX_SETUP && !self.setup_us.contains_key(key) {
+            let (cold, &cost) = self.setup_us.iter().min_by_key(|(_, cost)| **cost).unwrap();
+            if us <= cost {
+                return false;
+            }
+            let cold = cold.clone();
+            self.setup_us.remove(&cold);
+        }
+        self.setup_us.insert(key.to_owned(), us);
+        true
+    }
+
+    fn changed(&mut self) {
+        self.dirty = true;
+        // Coalesce bursts during streaming, even if a loading frame takes seconds.
+        if self.last_save.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
+            self.save();
+        }
+    }
+
+    fn save(&mut self) {
+        if !self.queued {
+            LATE_WRITES.fetch_add(1, Relaxed);
+            self.queued = send(Job::Late);
+            if !self.queued {
+                LATE_WRITES.fetch_sub(1, Relaxed);
+            }
+        }
+        if self.queued {
+            self.last_save = Some(Instant::now());
+            self.dirty = false;
+        }
+    }
+
+    fn text(&self) -> String {
+        use std::fmt::Write;
+        let mut text = String::new();
+        for key in &self.keys {
+            let _ = writeln!(text, "{key}");
+        }
+        for (key, us) in self.setup_us.iter().chain(&self.resident_us) {
+            let _ = writeln!(text, "{key} {us}");
+        }
+        text
+    }
+}
+
+pub(crate) fn late_graphics() -> (HashSet<String>, HashSet<String>) {
+    let Some(dir) = dir() else { return Default::default() };
+    let mut late = late_keys(&std::fs::read_to_string(dir.join(LATE_FILE)).unwrap_or_default());
+    let gameplay = late.keys.iter().cloned().collect();
+    let setup = late.setup_us.keys().cloned().collect();
+    // Let new scenes gradually replace old ones. A menu-only run never saves this decay.
+    for cost in late.setup_us.values_mut().chain(late.resident_us.values_mut()) {
+        *cost -= *cost / 4;
+    }
+    let _ = LATE.set(Mutex::new(late));
+    (gameplay, setup)
+}
+
+fn late_keys(text: &str) -> LateGraphics {
+    let mut late = LateGraphics::default();
+    for line in text.lines() {
+        let (key, us) = line.split_once(' ').unwrap_or((line, ""));
+        if key.len() != 32 || !key.bytes().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        if us.is_empty() {
+            late.remember(key, false);
+        } else if let Ok(us) = us.parse() {
+            late.remember_setup(key, us);
+        }
+    }
+    late
 }
 
 #[test]
@@ -627,23 +767,127 @@ fn late_keys_are_validated_and_bounded() {
     for i in 0..=MAX_LATE {
         text.push_str(&format!("{i:032x}\n"));
     }
-    let keys = late_keys(&text);
+    let keys = late_keys(&text).keys;
     assert_eq!(keys.len(), MAX_LATE);
     assert!(keys.contains(&format!("{:032x}", MAX_LATE - 1)));
     assert!(!keys.contains(&format!("{MAX_LATE:032x}")));
+    let mut late = LateGraphics { keys, ..Default::default() };
+    let new = format!("{MAX_LATE:032x}");
+    assert!(!late.remember(&new, false));
+    assert!(late.remember(&new, true));
+    assert!(!late.remember(&new, true));
+    assert_eq!(late.keys.len(), MAX_LATE);
+    assert_eq!(late.keys.back(), Some(&new));
+    assert!(!late.keys.contains(&format!("{:032x}", 0)));
+    assert_eq!(late_keys(&late.text()).keys, late.keys);
 }
 
-pub(crate) fn note_late(key: &str) {
-    let Some(keys) = LATE.get() else { return };
-    let mut keys = keys.lock().unwrap_or_else(|e| e.into_inner());
-    if keys.len() < MAX_LATE && !keys.contains(key) && send(Job::Late(key.to_owned())) {
-        keys.insert(key.to_owned());
+#[test]
+fn startup_and_gameplay_do_not_keep_the_same_pipeline_twice() {
+    let key = "00000000000000000000000000000001";
+    let mut late = LateGraphics::default();
+    assert!(late.remember_setup(key, 8500));
+    assert!(late.remember(key, true));
+    assert!(late.remember_setup(key, 16000));
+    assert!(!late.remember_setup(key, 8000));
+    assert_eq!(late.resident_us[key], 16000);
+    assert!(late.setup_us.is_empty());
+    for text in [format!("{key} 8500\n{key}"), format!("{key}\n{key} 8500")] {
+        let reloaded = late_keys(&text);
+        assert_eq!(reloaded.keys, late.keys);
+        assert!(reloaded.setup_us.is_empty());
+        assert_eq!(reloaded.resident_us[key], 8500);
+    }
+}
+
+#[test]
+fn eviction_returns_an_expensive_pipeline_to_the_ranked_list() {
+    let mut late = LateGraphics::default();
+    for i in 0..MAX_LATE {
+        late.remember(&format!("{i:032x}"), false);
+    }
+    let old = format!("{:032x}", 0);
+    late.remember_setup(&old, 9000);
+    for i in MAX_LATE..MAX_LATE + MAX_SETUP {
+        late.remember_setup(&format!("{i:032x}"), 500);
+    }
+    let mut late = late_keys(&late.text());
+    let new = format!("{MAX_LATE:032x}");
+    assert!(late.remember(&new, true));
+    assert_eq!(late.setup_us[&old], 9000);
+    assert_eq!(late.setup_us.len(), MAX_SETUP);
+    assert!(!late.setup_us.contains_key(&new));
+    assert_eq!(late.resident_us.len(), 1);
+    assert_eq!(late.resident_us[&new], 500);
+}
+
+#[test]
+fn active_precompiled_pipeline_survives_a_new_scene_miss() {
+    let mut late = LateGraphics::default();
+    for i in 0..MAX_LATE {
+        assert!(late.remember(&format!("{i:032x}"), false));
+    }
+    let used = format!("{:032x}", 0);
+    assert!(late.remember(&used, false));
+    assert!(late.remember(&format!("{MAX_LATE:032x}"), true));
+    let restored = late_keys(&late.text());
+    assert_eq!(restored.keys.len(), MAX_LATE);
+    assert!(restored.keys.contains(&used));
+    assert!(!restored.keys.contains(&format!("{:032x}", 1)));
+}
+
+#[test]
+fn setup_retains_the_costliest_unique_waits_without_displacing_gameplay() {
+    let mut late = late_keys("bad 40000\n00000000000000000000000000000000 invalid\n");
+    assert!(late.setup_us.is_empty());
+    late.remember(&format!("{:032x}", 999), true);
+    for i in 1..=MAX_SETUP {
+        assert!(late.remember_setup(&format!("{i:032x}"), i as u64));
+    }
+    let first = format!("{:032x}", 1);
+    let extra = format!("{:032x}", MAX_SETUP + 1);
+    assert!(!late.remember_setup(&extra, 1));
+    assert!(late.remember_setup(&first, 50000));
+    assert!(!late.remember_setup(&first, 40000));
+    assert!(late.remember_setup(&extra, 60000));
+    assert!(!late.setup_us.contains_key(&format!("{:032x}", 2)));
+    let restored = late_keys(&late.text());
+    assert_eq!(restored.keys, late.keys);
+    assert_eq!(restored.setup_us.len(), MAX_SETUP);
+    assert_eq!(restored.setup_us, late.setup_us);
+}
+
+pub(crate) fn note_setup(key: &str, waited: Duration) {
+    let Some(late) = LATE.get() else { return };
+    let mut late = late.lock().unwrap_or_else(|e| e.into_inner());
+    if late.remember_setup(key, waited.as_micros() as u64) {
+        late.changed();
+    }
+}
+
+pub(crate) fn flush_graphics() {
+    let Some(late) = LATE.get() else { return };
+    let mut late = late.lock().unwrap_or_else(|e| e.into_inner());
+    if late.dirty {
+        late.save();
+    }
+}
+
+pub(crate) fn note_late(key: &str, missed: bool, waited: Duration) {
+    let Some(late) = LATE.get() else { return };
+    let mut late = late.lock().unwrap_or_else(|e| e.into_inner());
+    // A slow hit cannot evict a missed deadline. Compete for the existing
+    // cost-ranked slots if the gameplay list is full instead.
+    let promoted = late.remember(key, missed);
+    if late.remember_setup(key, waited.as_micros() as u64) || promoted {
+        late.changed();
     }
 }
 
 /// What the writer is given.
 enum Job {
-    Late(String),
+    HotLibrary,
+    Late,
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
     Entry { name: String, blob: Arc<[u8]>, replace: bool },
@@ -686,14 +930,24 @@ fn send(job: Job) -> bool {
             }
             for job in jobs {
                 match job {
-                    Job::Late(key) => {
-                        use std::io::Write;
-                        let Some(dir) = dir() else { continue };
-                        if let Err(error) = std::fs::OpenOptions::new().create(true).append(true)
-                            .open(dir.join(LATE_FILE)).and_then(|mut file| writeln!(file, "{key}"))
+                    Job::HotLibrary => hotlib::save(),
+                    Job::Late => {
+                        let (Some(dir), Some(late)) = (dir(), LATE.get()) else {
+                            LATE_WRITES.fetch_sub(1, Relaxed);
+                            continue;
+                        };
+                        let text = {
+                            let mut late = late.lock().unwrap_or_else(|e| e.into_inner());
+                            late.queued = false;
+                            late.text()
+                        };
+                        let tmp = dir.join(format!("{LATE_FILE}.{}.tmp", std::process::id()));
+                        if let Err(error) = std::fs::write(&tmp, text)
+                            .and_then(|()| std::fs::rename(&tmp, dir.join(LATE_FILE)))
                         {
-                            tracing::warn!(%error, "could not save late graphics pipeline key");
+                            tracing::warn!(%error, "could not save late graphics pipeline keys");
                         }
+                        LATE_WRITES.fetch_sub(1, Relaxed);
                     }
                     Job::Entry { name, blob, replace } => {
                         write(&name, &blob, replace);
@@ -760,11 +1014,15 @@ fn write(name: &str, blob: &[u8], replace: bool) {
 /// entries were written since the last time, the writer appends to the
 /// list and says the counts.
 pub(crate) fn save_soon() {
+    flush_graphics();
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();
     if now < LAST.load(Relaxed) + 20_000 {
         return;
+    }
+    if !super::make::setting_up() {
+        hotlib::checkpoint();
     }
     let written = COUNTS.written.load(Relaxed);
     if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
@@ -777,14 +1035,16 @@ pub(crate) fn save_soon() {
 
 /// Blob writes still queued for the writer.
 pub(crate) fn writes_left() -> u64 {
-    COUNTS.queue.load(Relaxed)
+    COUNTS.queue.load(Relaxed) + LATE_WRITES.load(Relaxed) + hotlib::pending()
 }
 
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
+    flush_graphics();
+    hotlib::enqueue();
     let began = Instant::now();
-    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
+    while writes_left() > 0 && began.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(10));
     }
     say("the end");
@@ -810,8 +1070,12 @@ fn say(at: &str) {
         .join("; ");
     let loaded: u64 = COUNTS.with_blob.iter().map(Timed::n).sum();
     let made: u64 = COUNTS.without.iter().map(Timed::n).sum();
+    let (hot_hits, hot_misses, hot_stored) = hotlib::stats();
     tracing::debug!(
         at,
+        hot_hits,
+        hot_misses,
+        hot_stored,
         loaded_with_blob = loaded,
         made_without = made,
         no_entry = COUNTS.absent.load(Relaxed),

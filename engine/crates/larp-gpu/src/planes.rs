@@ -268,9 +268,10 @@ pub(crate) fn try_ui_box(
     format: DXGI_FORMAT,
     plane: &ID3D12Resource,
     viewed: DXGI_FORMAT,
+    native_dlss: bool,
 ) -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("LARP_SCENE_UI_BOX").is_some_and(|v| v == "1")) {
+    static ON: OnceLock<Option<bool>> = OnceLock::new();
+    if !ON.get_or_init(|| std::env::var_os("LARP_SCENE_UI_BOX").map(|v| v == "1")).unwrap_or(native_dlss) {
         return false;
     }
     let drew = record_draw(host, list, back, [2560, 1440], format, [plane], viewed, true, true);

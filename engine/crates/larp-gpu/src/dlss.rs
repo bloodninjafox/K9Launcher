@@ -815,7 +815,7 @@ pub fn prepare() -> Result<String, String> {
         ));
     }
     let preset = preset();
-    let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() != Ok("title");
+    let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
     let _ = NGX.set(Ngx {
         allocate,
         destroy,
@@ -834,7 +834,7 @@ pub fn prepare() -> Result<String, String> {
         if negate_jitter {
             ", jitter negated except at DLAA, where the title's sign is kept (LARP_DLSS_JITTER=title keeps it in every mode)"
         } else {
-            ", jitter with the title's sign (LARP_DLSS_JITTER=title)"
+            ", jitter with the title's sign (LARP_DLSS_JITTER=negate restores the old upscale path)"
         },
         rr_note.map_or(String::new(), |note| format!("; {note}"))
     ))
@@ -1291,8 +1291,7 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            let count = phase_count(render, display);
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -1332,6 +1331,14 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             FFX_UNKNOWN_DESCTYPE
         }
     }
+}
+
+/// Jitter phases for a render width and a display width: 8 times the ratio of
+/// pixel areas, rounded up (NVIDIA's DLSS guide 3.7.1 lists 24 for Balanced,
+/// where truncating gave 23).
+fn phase_count(render: u32, display: u32) -> i32 {
+    let phases = (8 * u128::from(display).pow(2)).div_ceil(u128::from(render).pow(2));
+    i32::try_from(phases).unwrap_or(i32::MAX)
 }
 
 fn once_unknown(call: &str, kind: u64) {
@@ -1625,10 +1632,8 @@ fn drawn_at_output(render: [u32; 2], output: [u32; 2]) -> bool {
         && render[1] as f32 / output[1] as f32 >= 0.98
 }
 
-/// Jitter handed to the direct NGX path. That path negates the title's
-/// offset, and FidelityFX and NGX use the same sign, so at DLAA the
-/// negation is left off. An upscale keeps it. `negate` is false for FSR
-/// and when `LARP_DLSS_JITTER=title`.
+/// The title already supplies pixel offsets in NGX's direction. Negation
+/// doubled the camera wobble over the sample cycle during an upscale.
 fn jitter_for_dlss(title: [f32; 2], render: [u32; 2], output: [u32; 2], negate: bool) -> [f32; 2] {
     if negate && !drawn_at_output(render, output) {
         [-title[0], -title[1]]
@@ -1828,6 +1833,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
         let raw = list.list.as_raw();
         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
+        // Every consumer of this dispatch must agree on the motion and jitter.
+        let jitter = sanitize_jitter(jitter);
+        let scale = sanitize_mv_scale(scale);
+        let (pre_exposure, frame_ms) = sanitize_scalars(pre_exposure, frame_ms);
         let mut complete = |state: &mut crate::draw::State, reset: bool, auto_exposure: bool, sharpen: Option<crate::sharpen::Prepared>| {
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
@@ -1842,10 +1851,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     depth,
                     vectors,
                     render,
-                    vectors_scale: [
-                        if scale[0] == 0.0 { 1.0 } else { scale[0] },
-                        if scale[1] == 0.0 { 1.0 } else { scale[1] },
-                    ],
+                    vectors_scale: scale,
                     jitter,
                     hdr: ctx.flags & FFX_HDR != 0,
                     depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
@@ -1886,19 +1892,19 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         };
         let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
         if rr::ready() {
-            let jitter = sanitize_jitter(jitter);
-            let scale = sanitize_mv_scale(scale);
-            let (pre_exposure, frame_ms) = sanitize_scalars(pre_exposure, frame_ms);
+            let view_reset = reset || ctx.rr_feature.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                .is_none_or(|f| !serves(f, render, upscale, auto_exposure) || f.history.needs_reset(dispatch_number, false));
             let guides = rr::gather(
                 list,
                 &rr::DispatchInfo {
+                    dispatch_number,
                     render,
                     native: render == upscale,
                     jitter,
                     mvec_scale: scale,
                     hdr: ctx.flags & FFX_HDR != 0,
                     motion_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
-                    reset,
+                    reset: view_reset,
                     depth_title: title_depth as usize,
                     primary_depth: depth_res,
                     primary_motion: vectors_res,
@@ -2109,22 +2115,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
-            // A non-finite value spreads as pink or white blobs, and a gap in
-            // the dispatch numbers leaves history on the wrong frame.
-            let safe_jitter = sanitize_jitter(jitter);
-            let safe_scale = sanitize_mv_scale(scale);
-            let (safe_pre_exposure, safe_frame_ms) = sanitize_scalars(pre_exposure, frame_ms);
-            map.set_f32(c"Jitter.Offset.X", safe_jitter[0]);
-            map.set_f32(c"Jitter.Offset.Y", safe_jitter[1]);
-            map.set_f32(c"MV.Scale.X", safe_scale[0]);
-            map.set_f32(c"MV.Scale.Y", safe_scale[1]);
+            map.set_f32(c"Jitter.Offset.X", jitter[0]);
+            map.set_f32(c"Jitter.Offset.Y", jitter[1]);
+            map.set_f32(c"MV.Scale.X", scale[0]);
+            map.set_f32(c"MV.Scale.Y", scale[1]);
             map.set_i32(c"Reset", i32::from(reset));
             map.set_f32(c"Sharpness", 0.0);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
-            map.set_f32(c"DLSS.Pre.Exposure", safe_pre_exposure);
+            map.set_f32(c"DLSS.Pre.Exposure", pre_exposure);
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
-            map.set_f32(c"FrameTimeDeltaInMsec", safe_frame_ms);
+            map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
             // SAFETY: an open host list, a live feature and its map.
             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
             feature.history.evaluated(dispatch_number, result);
@@ -2215,6 +2216,21 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn jitter_phases_round_up_to_nvidias_table() {
+        // Render width against a 2560 display: Performance, Balanced, Quality, Ultra Performance.
+        assert_eq!(phase_count(1280, 2560), 32);
+        assert_eq!(phase_count(1485, 2560), 24);
+        assert_eq!(phase_count(1707, 2560), 18);
+        assert_eq!(phase_count(853, 2560), 73);
+        assert_eq!(phase_count(1280 * 3, 1280 * 9), 72);
+        assert_eq!(phase_count(2560, 2560), 8);
+        // Just over an integer: 24.000542... must round up to 25.
+        assert_eq!(phase_count(1478, 2560), 25);
+        assert_eq!(phase_count(1414, 3840), 60);
+        assert_eq!(phase_count(1, u32::MAX), i32::MAX);
+    }
+
 
     /// A feature of no NGX object (its release does nothing without NGX).
     fn feature(render: [u32; 2], output: [u32; 2], auto_exposure: bool, ffx: u32) -> Feature {
@@ -2258,14 +2274,14 @@ mod tests {
     }
 
     #[test]
-    fn dlaa_keeps_the_title_jitter_sign() {
+    fn native_and_upscaled_paths_preserve_the_title_jitter_unless_overridden() {
         let title = [-0.245_f32, -0.430];
         let dlaa = [3840, 2160];
         assert_eq!(jitter_for_dlss(title, dlaa, dlaa, true), title);
-        // Quality (0.667) stays negated. One native axis is not DLAA.
+        assert_eq!(jitter_for_dlss(title, [1712, 960], [2560, 1440], false), title);
+        // The legacy override only affects upscaling.
         assert_eq!(jitter_for_dlss(title, [2560, 1440], dlaa, true), [0.245, 0.430]);
         assert_eq!(jitter_for_dlss(title, [3840, 1440], dlaa, true), [0.245, 0.430]);
-        // FSR, and LARP_DLSS_JITTER=title, pass the title's sign in every mode.
         assert_eq!(jitter_for_dlss(title, [2560, 1440], dlaa, false), title);
         // A zero size is not DLAA, so the negation stays.
         assert_eq!(jitter_for_dlss(title, [0, 0], dlaa, true), [0.245, 0.430]);

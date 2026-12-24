@@ -16,6 +16,21 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+pub(crate) fn room_for_lists() -> bool {
+    let Ok(heaps) = super::SHADER_HEAPS.try_read() else { return false };
+    let mut found = false;
+    for &(_, _, at) in heaps.iter() {
+        // Registration holds the heap live until the read guard is released.
+        let Some(Some(h)) = super::heap(at as *const _).host.get() else { continue };
+        if h.sampler { continue; }
+        if h.dynamic == 0 || h.free.load(std::sync::atomic::Ordering::Relaxed) < h.dynamic / 3 {
+            return false;
+        }
+        found = true;
+    }
+    found
+}
+
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,

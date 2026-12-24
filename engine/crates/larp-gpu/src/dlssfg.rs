@@ -300,7 +300,11 @@ pub(crate) fn asked() -> u32 {
 pub(crate) fn apex_present() -> bool {
     static APEX: OnceLock<bool> = OnceLock::new();
     *APEX.get_or_init(|| std::env::var_os("LARP_APEX_FG").is_some_and(|v| v == "1"))
-        && chosen() == Generator::Dlss && running() != Some(Generator::Fsr)
+        && dlss_present()
+}
+
+pub(crate) fn dlss_present() -> bool {
+    chosen() == Generator::Dlss && running() != Some(Generator::Fsr)
 }
 
 /// The generator asked for, and the count asked for within what it offers.
@@ -454,7 +458,7 @@ struct InputCopies {
 
 /// A frame's inputs, from its dispatch to its present.
 struct Inputs {
-    warp_frame: u64,
+    present_id: u64,
     copied: bool,
     upscale: [u32; 2],
     consumed: crate::framewarp::ConsumedInput,
@@ -606,7 +610,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         COPIED.fetch_add(1, Relaxed);
     }
     let inputs = Inputs {
-        warp_frame: 0,
+        present_id: 0,
         copied,
         upscale: d.upscale,
         consumed: crate::framewarp::snapshot_consumed(),
@@ -651,9 +655,7 @@ pub(crate) fn submitted(lists: &[This]) {
     for &list in lists {
         if let Some(i) = pending.iter().position(|(k, _)| *k == list as usize) {
             let (_, mut inputs) = pending.remove(i);
-            if inputs.copies.vectors.is_none() {
-                inputs.warp_frame = crate::queue::presented() + 1;
-            }
+            inputs.present_id = crate::queue::presented() + 1;
             let mut submitted = held(&SUBMITTED);
             // A dispatch no present took: its reset still counts.
             inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
@@ -667,7 +669,7 @@ pub(crate) fn submitted(lists: &[This]) {
 pub(crate) fn take_for_framewarp(size: [u32; 2]) -> Option<crate::framewarp::WarpFrameInputs> {
     let inputs = held(&SUBMITTED).take()?;
     let (width, height, _) = inputs.copies.made_for[0];
-    if !crate::framewarp::wants_inputs() || inputs.warp_frame != crate::queue::presented()
+    if !crate::framewarp::wants_inputs() || inputs.present_id != crate::queue::presented()
         || inputs.upscale.contains(&0) || inputs.render.contains(&0)
         || u64::from(inputs.render[0]) > width || inputs.render[1] > height
         || u64::from(inputs.upscale[0]) * u64::from(size[1]) != u64::from(size[0]) * u64::from(inputs.upscale[1])
@@ -1076,9 +1078,9 @@ impl Presenting {
 
     fn present(&self, reflex: Option<&mut Presentation<'_>>) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        let flags = crate::host::present_flags();
+        let (interval, flags) = crate::host::present_options();
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        if crate::host::presented(crate::reflex::present(reflex, || unsafe { self.swap_chain.Present(0, flags) })) {
+        if crate::host::presented(crate::reflex::present(reflex, || unsafe { self.swap_chain.Present(interval, flags) })) {
             PRESENTED.fetch_add(1, Relaxed);
         }
     }
@@ -1295,7 +1297,11 @@ pub(crate) fn present(
 ) -> bool {
     let target = wanted();
     // An unfinished frame (e.g. GetBuffer failed) breaks a run of successful presents.
-    if dlss.tagged.take().is_some() || target.0 != Generator::Dlss || target.1 != SL_EACH.load(Relaxed) {
+    let interrupted = dlss.tagged.take().is_some();
+    if interrupted || target.0 != Generator::Dlss || target.1 != SL_EACH.load(Relaxed) {
+        if interrupted {
+            *held(&SL_EARLIER) = None;
+        }
         dlss.streak = 0;
         dlss.tries = 0;
         dlss.pause = false;
@@ -1545,8 +1551,22 @@ pub(crate) fn present(
 /// DLSS-G; our lists (and the HUD-less picture) for the tags, which are not
 /// shown by us and start no pacer.
 static SL_EACH: AtomicU32 = AtomicU32::new(0);
-static SL_EARLIER: Mutex<Option<View>> = Mutex::new(None);
+static SL_EARLIER: Mutex<Option<(u64, Instant, View)>> = Mutex::new(None);
 static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
+
+// Streamline restarts its frame timer after 100 ms. Do not interpolate
+// against an old camera after a stall or a skipped presentation.
+fn continuous_history(previous: u64, current: u64, elapsed: Duration) -> bool {
+    previous.checked_add(1) == Some(current) && elapsed < Duration::from_millis(100)
+}
+
+#[test]
+fn frame_generation_needs_a_contiguous_camera_pair() {
+    assert!(continuous_history(7, 8, Duration::from_millis(34)));
+    assert!(!continuous_history(7, 7, Duration::from_millis(34)));
+    assert!(!continuous_history(7, 9, Duration::from_millis(34)));
+    assert!(!continuous_history(7, 8, Duration::from_millis(100)));
+}
 
 /// Streamline's frame generation off, its resources kept.
 fn streamline_off() {
@@ -1631,7 +1651,7 @@ fn streamline_frame(
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let inputs = held(&SUBMITTED).take();
     let mut earlier = held(&SL_EARLIER);
-    let off = |earlier: &mut Option<View>, counter: &AtomicU64| {
+    let off = |earlier: &mut Option<(u64, Instant, View)>, counter: &AtomicU64| {
         counter.fetch_add(1, Relaxed);
         *earlier = None;
         crate::streamline::dlssg(false, count);
@@ -1640,7 +1660,10 @@ fn streamline_frame(
     if plain {
         return off(&mut earlier, &STEPPED_ASIDE);
     }
-    let Some(inputs) = inputs else { return off(&mut earlier, &NO_INPUTS) };
+    let present_id = crate::queue::presented();
+    let Some(inputs) = inputs.filter(|input| input.present_id == present_id) else {
+        return off(&mut earlier, &NO_INPUTS);
+    };
     let Some(motion) = inputs.copies.vectors.as_ref() else { return off(&mut earlier, &NO_INPUTS) };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         return off(&mut earlier, &NO_CAMERA);
@@ -1655,8 +1678,12 @@ fn streamline_frame(
         }
         return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
     }
-    let reset = inputs.reset || earlier.is_none();
-    let before = earlier.unwrap_or(view);
+    let now = Instant::now();
+    let prior = earlier.filter(|(id, at, _)| {
+        !inputs.reset && continuous_history(*id, present_id, now.saturating_duration_since(*at))
+    });
+    let reset = prior.is_none();
+    let before = prior.map_or(view, |(_, _, camera)| camera);
     let [right, up, forward, position] = view.axes();
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
     let mut constants = crate::streamline::Constants::default();
@@ -1752,7 +1779,7 @@ fn streamline_frame(
     if !ran || !tagged || !crate::streamline::dlssg(true, count) {
         return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
     }
-    *earlier = Some(view);
+    *earlier = Some((present_id, now, view));
     RESETS.fetch_add(u64::from(reset), Relaxed);
     Some(Tagged { count, reset, hudless: hudless.is_some() })
 }

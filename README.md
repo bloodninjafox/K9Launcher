@@ -2,13 +2,15 @@
 
 K9Launcher runs an Xbox Series title on Windows through a DirectX 12 compatibility engine. Open **K9Launcher.exe** to choose your display, graphics and controls before playing. Press **F9** in game to see native FPS, frame times and memory use.
 
-**Build `6b928226` · December 16, 2026 · Windows x64 · Experimental**
+**Build `16f1e925` · December 24, 2026 · Windows x64 · Experimental**
 
-[**Windows x64 portable ZIP**](https://github.com/bloodninjafox/K9Launcher/releases/download/build-6b928226/K9Launcher-6b928226-portable.zip) · [Optional XeSS ZIP](https://github.com/bloodninjafox/K9Launcher/releases/download/build-6b928226/K9Launcher-6b928226-XeSS.zip) · [Source ZIP](https://github.com/bloodninjafox/K9Launcher/releases/download/build-6b928226/K9Launcher-6b928226-source.zip) · [SHA-256 checksums](https://github.com/bloodninjafox/K9Launcher/releases/download/build-6b928226/SHA256SUMS.txt)
+[**Windows x64 portable ZIP**](https://github.com/bloodninjafox/K9Launcher/releases/download/build-16f1e925/K9Launcher-16f1e925-portable.zip) · [Optional XeSS ZIP](https://github.com/bloodninjafox/K9Launcher/releases/download/build-16f1e925/K9Launcher-16f1e925-XeSS.zip) · [Source ZIP](https://github.com/bloodninjafox/K9Launcher/releases/download/build-16f1e925/K9Launcher-16f1e925-source.zip) · [SHA-256 checksums](https://github.com/bloodninjafox/K9Launcher/releases/download/build-16f1e925/SHA256SUMS.txt)
 
-[**Setup guide**](#setup-guide) · [Download from GTAHub](https://git.gtahub.st/stitch_tha_k9_420/K9Launcher/releases/tag/build-6b928226) · [Release notes](releases/6b928226.md) · [Changelog](CHANGELOG.md) · [Build from source](engine/README.md)
+[**Setup guide**](#setup-guide) · [Download from GTAHub](https://git.gtahub.st/stitch_tha_k9_420/K9Launcher/releases/tag/build-16f1e925) · [Release notes](releases/16f1e925.md) · [Changelog](CHANGELOG.md) · [Build from source](engine/README.md)
 
 > **Bring your own game files.** Choose the complete folder containing `game_scarlett_master.exe`. The downloads contain no game executable, assets, saves or personal settings.
+
+**This release focuses on frame pacing, memory use and reflections.** The new **VIDEO MEMORY** tab lets you adjust the budget and leave headroom for other apps. **SCREEN** now includes VSync. [See what changed](#what-changed-in-16f1e925).
 
 **New installs start at native 1440p with DLAA and frame generation off.** Existing profiles keep their settings, even when you extract the update to a new folder.
 
@@ -17,7 +19,7 @@ K9Launcher runs an Xbox Series title on Windows through a DirectX 12 compatibili
 ### 1. Install or update
 
 1. Use **Windows 10 or 11 x64** with a DirectX 12 graphics driver. The native DLAA setup below requires a compatible NVIDIA RTX GPU. See [Requirements](#requirements) for CPU and GPU details.
-2. Download the **Windows x64 portable ZIP** from [GitHub](https://github.com/bloodninjafox/K9Launcher/releases/tag/build-6b928226) or [GTAHub](https://git.gtahub.st/stitch_tha_k9_420/K9Launcher/releases/tag/build-6b928226). Choose `K9Launcher-6b928226-portable.zip` under the release downloads. The source archives are for developers.
+2. Download the **Windows x64 portable ZIP** from [GitHub](https://github.com/bloodninjafox/K9Launcher/releases/tag/build-16f1e925) or [GTAHub](https://git.gtahub.st/stitch_tha_k9_420/K9Launcher/releases/tag/build-16f1e925). Choose `K9Launcher-16f1e925-portable.zip` under the release downloads. The source archives are for developers.
 3. Extract the entire ZIP into a writable folder such as `C:\Games\K9Launcher`. Keep `K9Launcher.exe`, `darner.exe`, `shared-scratch.dll`, the other DLLs and the `D3D12`, `nvidia-sdk` and `shader-replace` folders together. Leave the game files in their original location.
 4. Open **K9Launcher.exe**. To see settings on every launch, point your desktop shortcut to that file. In **GAME → Browse**, select `game_scarlett_master.exe` in your complete game folder.
 5. Connect a controller or enable **CONTROLS → Mouse and keyboard**. In the game, **Enter** maps to **A** and **Backspace** maps to **B**. See [Controls](#controls) for the full layout.
@@ -26,7 +28,7 @@ K9Launcher runs an Xbox Series title on Windows through a DirectX 12 compatibili
 
 ### 2. Check the native 1440p defaults
 
-This setup keeps hardware ray tracing and full texture detail. **DLAA** renders at 2560 × 1440 and applies anti-aliasing at that resolution. The portable ZIP includes the required NVIDIA components. You can leave Apex, XeSS, RenoDX and Frame Warp uninstalled.
+This setup keeps hardware ray tracing and full texture detail. **DLAA** renders at 2560 × 1440 and applies anti-aliasing at that resolution. The portable ZIP includes the required NVIDIA components. You can leave Apex, XeSS and Frame Warp uninstalled.
 
 **First launch on RTX** — Check the settings below. No preset import is needed. If your card does not support DLAA, choose **Upscaler → Off** or install the optional XeSS package and select a compatible mode.
 
@@ -37,9 +39,8 @@ This setup keeps hardware ray tracing and full texture detail. **DLAA** renders 
 | **PICTURE** | **Console** → Xbox Series X · **Output** → 1440 · **Upscaler** → DLAA · **Sharpen** → Off · **Frame rate** → 60 fps · **Motion blur** → On |
 | **FRAMES** | **Frame generation** → Off · **Reflex 2 Frame Warp** → Off · **Reflex** → Off · **Performance panel** → On |
 | **LIGHT** | **Ray tracing** → Hardware · **DLSS Ray Reconstruction** → Off |
-| **DLSS 5** | **DLSS 5** → Off. Skip this step if the add-on is unavailable. |
 | **DETAIL** | **Texture detail** → Full |
-| **SCREEN** | **Display mode** → Borderless window |
+| **SCREEN** | **Display mode** → Borderless window · **VSync** → Off |
 | **ENGINE** | **Async compute** → On · **RAM cache** → On · **Targeted GPU barriers** → On |
 
 Choose **1440** in Output. **1080 to 1440** uses a smaller input image. The **60 fps** setting is a ceiling, and the **Frame generator** selection has no effect while generation is off. If Frame Warp is grayed out with Reflex off, it is inactive. Leave the other options unchanged.
@@ -54,20 +55,27 @@ Choose **1440** in Output. **1080 to 1440** uses a smaller input image. The **60
 
 ### 4. Adjust for your PC or switch back
 
-- **Need more GPU headroom?** Keep Output at 1440 and switch Upscaler to **Quality**. This renders fewer pixels and can soften distant detail. For Intel XeSS, extract the [optional XeSS ZIP](https://github.com/bloodninjafox/K9Launcher/releases/download/build-6b928226/K9Launcher-6b928226-XeSS.zip) into the same parent directory, merge the matching folders and check for `libxess.dll` beside `darner.exe`. Reopen K9Launcher.
+- **Need more GPU headroom?** Keep Output at 1440 and switch Upscaler to **Quality**. This renders fewer pixels and can soften distant detail. For Intel XeSS, extract the [optional XeSS ZIP](https://github.com/bloodninjafox/K9Launcher/releases/download/build-16f1e925/K9Launcher-16f1e925-XeSS.zip) into the same parent directory, merge the matching folders and check for `libxess.dll` beside `darner.exe`. Reopen K9Launcher.
 - **Controls feel delayed?** Try **Reflex On** or **Boost** and compare the same route. The recommended Off setting favors frame pacing on the tested PC.
 - **Textures flash or objects disappear?** Turn **ENGINE → Targeted GPU barriers** off, restart and compare the same view. This option is experimental.
 - **Going back to your previous setup?** Restore the values from your screenshots. Enable Reflex before Frame Warp if you use it. Set frame generation last. Reopen the game after changes. **Restore Defaults** resets other preferences too.
 
 For optional graphics features, see [Included and optional components](#included-and-optional-components). For startup problems, see [Settings and troubleshooting](#settings-and-troubleshooting).
 
-## What changed in 6b928226
+## What changed in 16f1e925
 
-| Change | What you’ll see |
+| Area | What changes during play |
 | --- | --- |
-| First launch | Start on Xbox Series X at 1440p with DLAA, full textures, hardware ray tracing and a 60 fps ceiling. The performance panel starts enabled. Press F9 to toggle it. |
-| First game session | The game now remembers the motion blur selection made before its first settings file exists. |
-| Upgrades | Saved launcher, overlay, engine and in-game preferences take priority. Installing in a different folder does not reset your profile. |
+| Loading | The engine reuses compatible shader translations across launcher updates. It prepares previously used pipelines first, then up to 128 additional variants for object fades. |
+| Memory | Finished command lists let go of idle buffers sooner. If available system RAM drops below 6 GiB, a background worker asks Windows to trim empty pages. It stops at 8 GiB and leaves frequently reused blocks alone. |
+| Streaming | Eligible frame data can reach the GPU without an extra CPU copy. Shared or changing data keeps the staging path. Texture upgrades keep the last complete version available while new data arrives. |
+| Rendering | Readbacks wait for earlier GPU writes. A shader correction handles inactive pixels at triangle edges. Reflection changes address bright highlights, shadow history and transitions on rough surfaces. |
+
+**Tuning the new controls**
+
+- For tearing, try **SCREEN → VSync → On**. **Half refresh** targets half the display rate, which is 30 FPS on a 60 Hz screen. Frame generation can affect this behavior.
+- Under **VIDEO MEMORY**, start with the automatic budget. Increase **VRAM headroom** if other applications compete for memory. A tighter budget can make textures reload more often.
+- After updating, let the first shader preparation finish. The translator changed in this build. Future updates can reuse matching translations when the shader code, settings and hardware are compatible.
 
 ## Choosing a graphics setup
 
@@ -87,7 +95,6 @@ The portable build includes DirectX 12 and Visual C++ runtime components, NVIDIA
 
 - **Apex ANR (beta)** is optional. It requires its own matching engine, proxy and model files in the `anr` folder. See the [Apex setup guide](APEX.md). For the standard portable installation, use DLSS, FSR or frame generation Off.
 - **Reflex 2 Frame Warp** is experimental. It needs a compatible NVIDIA runtime in the `reflex2` folder next to `darner.exe` (`reflex2\nvngx_latewarp.dll`). Select DLSS, set Reflex to **On** or **Boost**, and turn frame generation **Off**. Without that runtime the launcher skips Frame Warp. Regular Reflex can still be used.
-- **RenoDX neural rendering** is an optional third-party add-on. If you use it, install [ReShade](https://reshade.me/) with full add-on support for `darner.exe` using DirectX 10/11/12. Its `dxgi.dll` and `ReShade.ini` sit beside `darner.exe` along with your separately supplied `renodx-dlss5.addon64` and `nvngx_dlssnr.dll`. The **DLSS 5** tab controls the installed add-on. Each extra pass increases GPU work. These files are separate from the included DLSS features.
 
 ## Requirements
 
@@ -106,7 +113,6 @@ The portable build includes DirectX 12 and Visual C++ runtime components, NVIDIA
 | Alt+Tab | Free the mouse and switch windows |
 | F10 | Open or close the settings menu over the game |
 | F9 | Show or hide native FPS, frame timing, RAM and VRAM usage |
-| F12 | Open or close the K9 mod menu, when it's installed (RB + d-pad left on a controller) |
 
 In **K9 SETTINGS**, use Up and Down to move, Left and Right to adjust, Enter to select and Esc to go back. Tab or Page Up and Page Down switch pages. While the menu is open, the game gets no input.
 
@@ -160,6 +166,8 @@ The [settings launcher](launcher) starts the [DirectX 12 engine](engine). The [G
 See the [changelog](CHANGELOG.md) for older builds. Download releases from [GitHub](https://github.com/bloodninjafox/K9Launcher/releases) or [GTAHub](https://git.gtahub.st/stitch_tha_k9_420/K9Launcher/releases).
 
 ## Credits and license
+
+See the [renderer contributions](engine/NOTICE-RENDERER.md), [streaming changes](engine/NOTICE-STREAMING.md) and [water fixes](engine/NOTICE-WATER.md) for upstream changes adapted to K9Launcher.
 
 - [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and its contributors is the base of the engine.
 - [CNF-Larp](https://git.gtahub.st/recklessfish/CNF-Larp) is the fork this engine continues from. It credits [XCL](https://github.com/ivall/xcl) as a behavior reference.

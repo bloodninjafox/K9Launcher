@@ -23,6 +23,8 @@ pub(crate) struct GraphicsState {
     blend: D3D12_BLEND_DESC,
     sample_mask: u32,
     rasterizer: D3D12_RASTERIZER_DESC,
+    title_bias: i32,
+    d16: bool,
     depth: D3D12_DEPTH_STENCIL_DESC,
     depth_bounds: bool,
     /// Input elements, their names pointing into `names`.
@@ -33,6 +35,38 @@ pub(crate) struct GraphicsState {
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     depth_format: DXGI_FORMAT,
     samples: DXGI_SAMPLE_DESC,
+}
+
+impl GraphicsState {
+    // Darner b0bc1ca7. Identical targets at another depth or stage are unrelated passes.
+    pub(super) fn fade_layout(&self, mesh: bool, pixel: bool) -> bool {
+        let Some(targets) = self.targets.RTFormats.get(..self.targets.NumRenderTargets as usize) else {
+            return false;
+        };
+        self.depth_format.0 == 20 && matches!((mesh, pixel, targets),
+            (true, true, [DXGI_FORMAT(10)]) |
+            (true, true, [DXGI_FORMAT(41), DXGI_FORMAT(61), DXGI_FORMAT(61)]) |
+            (true, false, []) |
+            (false, true, [DXGI_FORMAT(3)]))
+    }
+}
+
+#[test]
+fn fade_layout_needs_the_exact_stages_targets_and_depth() {
+    for (mesh, pixel, formats) in [(true, true, &[10][..]), (true, true, &[41, 61, 61]), (true, false, &[]), (false, true, &[3])] {
+        let mut g = GraphicsState::default();
+        g.targets.NumRenderTargets = formats.len() as u32;
+        for (target, &format) in g.targets.RTFormats.iter_mut().zip(formats) {
+            target.0 = format;
+        }
+        assert!(!g.fade_layout(mesh, pixel));
+        g.depth_format.0 = 20;
+        assert!(g.fade_layout(mesh, pixel));
+        assert!(!g.fade_layout(!mesh, pixel));
+        assert!(!g.fade_layout(mesh, !pixel));
+        g.targets.NumRenderTargets = 9;
+        assert!(!g.fade_layout(mesh, pixel));
+    }
 }
 
 impl Default for GraphicsState {
@@ -66,6 +100,8 @@ impl Default for GraphicsState {
                 DepthClipEnable: true.into(),
                 ..Default::default()
             },
+            title_bias: 0,
+            d16: false,
             depth: D3D12_DEPTH_STENCIL_DESC {
                 DepthEnable: true.into(),
                 DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
@@ -150,7 +186,25 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
     host
 }
 
+const D16_S8: u32 = 118;
+
+fn d16_bias_on() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(std::env::var("LARP_D16_BIAS").ok().as_deref().map(str::trim), Some("0" | "off"))
+    })
+}
+
 impl GraphicsState {
+    // Either subobject may arrive first. One D16_S8 bias step spans 256 host D24_S8 steps.
+    fn scale_bias(&mut self) {
+        self.rasterizer.DepthBias = if self.d16 && d16_bias_on() {
+            self.title_bias.saturating_mul(256)
+        } else {
+            self.title_bias
+        };
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers). Whether it took anything from it.
     ///
@@ -163,7 +217,11 @@ impl GraphicsState {
             match kind {
                 8 => self.blend = data.cast::<D3D12_BLEND_DESC>().read_unaligned(),
                 9 => self.sample_mask = data.cast::<u32>().read_unaligned(),
-                10 => self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned(),
+                10 => {
+                    self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned();
+                    self.title_bias = self.rasterizer.DepthBias;
+                    self.scale_bias();
+                }
                 11 => {
                     self.depth = data.cast::<D3D12_DEPTH_STENCIL_DESC>().read_unaligned();
                     self.depth_bounds = false;
@@ -226,6 +284,8 @@ impl GraphicsState {
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
                     self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
+                    self.d16 = f == D16_S8;
+                    self.scale_bias();
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
                 _ => return false,
@@ -843,8 +903,11 @@ impl HostPipeline {
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
             let made = super::blobs::pipeline(
+                &host.device,
                 &name,
                 "compute",
+                // SAFETY: the root signature and shader outlive this synchronous load.
+                |lib, key| unsafe { lib.LoadComputePipeline(key, &desc) },
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| unsafe {
@@ -1025,8 +1088,11 @@ impl HostPipeline {
                 return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
             }
             super::blobs::pipeline(
+                &host.device,
                 name,
                 "graphics",
+                // SAFETY: the root signature, input layout and shaders are still live.
+                |lib, key| unsafe { lib.LoadGraphicsPipeline(key, desc) },
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| unsafe {
@@ -1129,6 +1195,41 @@ fn cached_pso(cached: Option<&[u8]>) -> D3D12_CACHED_PIPELINE_STATE {
     })
 }
 
+/// The compiled shader includes its root signature, so it also identifies the layout.
+pub(crate) fn embedded_compute(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    code: &[u8],
+    pass: &str,
+) -> windows::core::Result<ID3D12PipelineState> {
+    let name = super::blobs::name("embedded compute", &[], &[code], "");
+    let start = std::time::Instant::now();
+    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        // SAFETY: the borrowed root outlives both synchronous calls.
+        pRootSignature: unsafe { std::mem::transmute_copy(root) },
+        CS: shader_bytecode(Some(code)),
+        ..Default::default()
+    };
+    let cached = std::cell::Cell::new(true);
+    let result = super::blobs::pipeline(
+        device,
+        &name,
+        "compute",
+        // SAFETY: the description points at live data.
+        |lib, key| unsafe { lib.LoadComputePipeline(key, &desc) },
+        |blob| {
+            cached.set(blob.is_some());
+            // SAFETY: the description and blob live through the device call.
+            unsafe { device.CreateComputePipelineState(&*with_cached(&desc, blob, |d, c| d.CachedPSO = c)) }
+        },
+    );
+    if result.is_ok() {
+        tracing::info!(target: "larp_gpu::performance", pass, cached = cached.get(),
+            elapsed_us = start.elapsed().as_micros() as u64, "embedded compute pipeline ready");
+    }
+    result
+}
+
 /// A copy of `desc` with `cached` set in it by `set` (`pipeline::blobs`).
 /// Bit for bit, and never dropped: the description's root signature is a
 /// borrowed pointer that neither copy releases.
@@ -1165,10 +1266,14 @@ fn stream_pipeline<S>(
         SizeInBytes: size_of::<S>(),
         pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
     };
+    let base = device;
     let device = device.cast::<ID3D12Device2>()?;
     super::blobs::pipeline(
+        base,
         name,
         kind,
+        // SAFETY: the stream holds complete subobjects pointing at live data.
+        |lib, key| unsafe { lib.cast::<ID3D12PipelineLibrary1>()?.LoadPipeline(key, &desc) },
         |cached| match cached {
             // SAFETY: the stream holds whole subobjects pointing at live data.
             None => unsafe { device.CreatePipelineState(&desc) },
@@ -1379,5 +1484,42 @@ fn root_signature(
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn d16_bias_follows_title_format_in_either_stream_order() {
+        #[repr(C)]
+        struct Raster(u32, D3D12_RASTERIZER_DESC);
+        let d16 = [16, D16_S8];
+        let d24 = [16, DXGI_FORMAT_D24_UNORM_S8_UINT.0 as u32];
+        for (bias, scaled) in [(0, 0), (2, 512), (-4, -1024), (i32::MIN, i32::MIN), (i32::MAX, i32::MAX)] {
+            let raster = Raster(10, D3D12_RASTERIZER_DESC {
+                DepthBias: bias,
+                DepthBiasClamp: 0.25,
+                SlopeScaledDepthBias: 1.5,
+                ..Default::default()
+            });
+            let r = (10, std::ptr::from_ref(&raster).cast::<u8>());
+            let d = (16, d16.as_ptr().cast::<u8>());
+            for order in [[r, d, d], [d, r, r]] {
+                let mut state = GraphicsState::default();
+                for (kind, at) in order {
+                    // SAFETY: each pointer names a complete matching subobject above.
+                    assert!(unsafe { state.read(kind, at) });
+                }
+                assert_eq!(state.depth_format, DXGI_FORMAT_D24_UNORM_S8_UINT);
+                assert_eq!(state.rasterizer.DepthBias, if d16_bias_on() { scaled } else { bias });
+                assert_eq!(state.rasterizer.DepthBiasClamp, 0.25);
+                assert_eq!(state.rasterizer.SlopeScaledDepthBias, 1.5);
+                // SAFETY: d24 holds a format subobject including the kind word.
+                assert!(unsafe { state.read(16, d24.as_ptr().cast()) });
+                assert_eq!(state.rasterizer.DepthBias, bias);
+            }
+        }
     }
 }

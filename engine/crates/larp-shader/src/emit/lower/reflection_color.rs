@@ -214,7 +214,44 @@ impl Lower<'_> {
             let is_culled = m.cmp(c, pred::NE, culled_bit, zero);
             let zero_out = m.bin(c, Bin::And, is_sparse, is_culled);
             let scale = m.select(c, zero_out, zero_f, traced_scale);
+            let water = resolve.sparse_shift == WATER.sparse_shift;
+            let scale = if water {
+                // Only hardware rays participate in budget culling. Screen and sky hits keep unit gain.
+                let bit31 = m.i32(0x8000_0000);
+                let ray = m.bin(c, Bin::And, word, bit31);
+                let hardware = m.cmp(c, pred::NE, ray, zero);
+                // Reject the whole sample before RGB9E5 can turn a bad channel into a coloured flash.
+                let high = m.f32(48.0f32.to_bits());
+                let low = m.f32((-65000.0f32).to_bits());
+                let valid = channels.map(|v| {
+                    let below = m.cmp(c, pred::OLT, v, high);
+                    let above = m.cmp(c, pred::OGT, v, low);
+                    m.bin(c, Bin::And, below, above)
+                });
+                let rg = m.bin(c, Bin::And, valid[0], valid[1]);
+                let rgb = m.bin(c, Bin::And, rg, valid[2]);
+                channels = channels.map(|v| m.select(c, rgb, v, zero_f));
+                m.select(c, hardware, scale, one_f)
+            } else {
+                scale
+            };
             channels = channels.map(|ch| m.bin(c, Bin::Mul, ch, scale));
+            if water {
+                // Limit only amplified outliers, scaling RGB together to preserve hue.
+                let limit = m.f32(24.0f32.to_bits());
+                let [r, g, b] = channels;
+                let red = m.cmp(c, pred::OGT, r, g);
+                let rg = m.select(c, red, r, g);
+                let blue = m.cmp(c, pred::OGT, b, rg);
+                let peak = m.select(c, blue, b, rg);
+                let boosted = m.cmp(c, pred::OGT, scale, one_f);
+                let over = m.cmp(c, pred::OGT, peak, limit);
+                let clip = m.bin(c, Bin::And, boosted, over);
+                let divisor = m.select(c, clip, peak, limit);
+                let gain = m.bin(c, Bin::SDiv, limit, divisor);
+                let gain = m.select(c, clip, gain, one_f);
+                channels = channels.map(|v| m.bin(c, Bin::Mul, v, gain));
+            }
         }
         let word = self.reflection_rgb9e5(channels);
         let output = self.handle(site, src, false, (0x1002, 0x405))?;

@@ -1,3 +1,4 @@
+// Water W1 (GCSC666): skips non-finite sums, guards slice writes, limits the extrema vote to marching lanes.
 // 6871d6e4b3ac9a10, compute: CS_TransmissionVolumetrics, the in-scatter and transmittance of the water over
 // the half-size image, and the froxel slices they feed. Each group of 8 x 8 threads is one console wave of 64
 // over an 8 x 8 block of pixels (lane = y * 8 + x).
@@ -395,13 +396,14 @@ uint2 group_min_max(bool act, uint lo, uint hi)
 struct Sums { float3 s, t; float n; };
 Sums group_sums(bool act, float3 s, float3 t)
 {
-    meet_put(0u, asuint(WaveActiveSum(act ? s.x : 0.0f)));
-    meet_put(1u, asuint(WaveActiveSum(act ? s.y : 0.0f)));
-    meet_put(2u, asuint(WaveActiveSum(act ? s.z : 0.0f)));
-    meet_put(3u, asuint(WaveActiveSum(act ? t.x : 0.0f)));
-    meet_put(4u, asuint(WaveActiveSum(act ? t.y : 0.0f)));
-    meet_put(5u, asuint(WaveActiveSum(act ? t.z : 0.0f)));
-    meet_put(6u, WaveActiveCountBits(act));
+    bool ok = act && all(isfinite(s)) && all(isfinite(t));
+    meet_put(0u, asuint(WaveActiveSum(ok ? s.x : 0.0f)));
+    meet_put(1u, asuint(WaveActiveSum(ok ? s.y : 0.0f)));
+    meet_put(2u, asuint(WaveActiveSum(ok ? s.z : 0.0f)));
+    meet_put(3u, asuint(WaveActiveSum(ok ? t.x : 0.0f)));
+    meet_put(4u, asuint(WaveActiveSum(ok ? t.y : 0.0f)));
+    meet_put(5u, asuint(WaveActiveSum(ok ? t.z : 0.0f)));
+    meet_put(6u, WaveActiveCountBits(ok));
     GroupMemoryBarrierWithGroupSync();
     P float3 rs = float3(asfloat(meet_get(0u, 0u)), asfloat(meet_get(0u, 1u)), asfloat(meet_get(0u, 2u)));
     P float3 rt = float3(asfloat(meet_get(0u, 3u)), asfloat(meet_get(0u, 4u)), asfloat(meet_get(0u, 5u)));
@@ -1980,13 +1982,16 @@ int slice_of(float t)
 // 0x4e80-0x4ed4, 0x52b0-0x530c, 0x5750-0x57ac): the loop stops at z == top, z >= top.
 void store_slices(int lo, int top, float3 sumS, float3 sumT, float count, uint fx, uint fy)
 {
-    if (lo > top) return;
+    int z = max(lo, 0);
+    top = min(top, 67);
+    if (z > top || !(count > 0.0f)) return;
     P float r = rcp_c(count);
     P float3 aS = float3(lmul(sumS.x, r), lmul(sumS.y, r), lmul(sumS.z, r));
     P float3 aT = float3(lmul(sumT.x, r), lmul(sumT.y, r), lmul(sumT.z, r));
+    aS = select(isfinite(aS), aS, 0.0f);
+    aT = select(isfinite(aT), aT, 1.0f);
     RWTexture3D<float4> v1e0 = ResourceDescriptorHeap[sB_1e0];
     RWTexture3D<float4> v200 = ResourceDescriptorHeap[sB_200];
-    int z = lo;
     for (;;) {
         v1e0[uint3(fx, fy, uint(z))] = float4(aS, 0.0f);
         v200[uint3(fx, fy, uint(z))] = float4(aT, 0.0f);
@@ -2006,14 +2011,16 @@ void run_copy(bool inc, uint lx, uint ly)
     if (lx == 0u && ly == 0u) { g_lds[0] = 0u; g_lds[1] = 0xffffffffu; }
     GroupMemoryBarrierWithGroupSync();
     uint key = (ly << 8u) | lx;                                   // 0x36c
-    if (inc) {
-        InterlockedMin(g_lds[1], (f16_bits(K.z21) << 16u) | key); // 0x3c0
-        InterlockedMax(g_lds[0], (f16_bits(K.dist) << 16u) | key);// 0x414
+    bool go = inc && K.go;                                        // the lanes that march
+    if (go) {
+        float kz21 = isfinite(K.z21) ? max(K.z21, 0.0f) : 65504.0f;
+        float kdist = isfinite(K.dist) ? max(K.dist, 0.0f) : 0.0f;
+        InterlockedMin(g_lds[1], (f16_bits(kz21) << 16u) | key); // 0x3c0
+        InterlockedMax(g_lds[0], (f16_bits(kdist) << 16u) | key);// 0x414
     }
     GroupMemoryBarrierWithGroupSync();
     uint kmax = g_lds[0], kmin = g_lds[1];                        // 0x4b4
     // LDS is written again only by the next copy, after that copy's first meeting.
-    bool go = inc && K.go;                                        // the lanes that march
     bool chosen = go && lx == (kmax & 0xffu) && ly == ((kmax >> 8u) & 0xffu);   // 0x4f4, 0x4fc, 0x524
     bool first = go && lx == (kmin & 0xffu) && ly == ((kmin >> 8u) & 0xffu);   // 0x534, 0x50c, 0x544
 
@@ -2598,10 +2605,16 @@ void run_copy(bool inc, uint lx, uint ly)
         RWTexture2D<float4> o1c0 = ResourceDescriptorHeap[sB_1c0];
         RWTexture2D<float4> o220 = ResourceDescriptorHeap[sB_220];
         bool none = 0.0f == fmax_c(K.o19, K.o20);                 // 0x57f4, 0x5808
-        o260[uint2(K.px, K.py)] = float4(lmul(a120_4, S.x), lmul(a120_4, S.y), lmul(a120_4, S.z), 0.0f);   // 0x585c
-        o240[uint2(K.px, K.py)] = float4(none ? 0.0f : T.x, none ? 0.0f : T.y, none ? 0.0f : T.z, 1.0f);   // 0x5864
-        o1c0[uint2(K.px, K.py)] = float4(D, 0.0f, 0.0f, 0.0f);    // 0x586c
-        o220[uint2(K.px, K.py)] = float4(lmul(a120_4, F.x), lmul(a120_4, F.y), lmul(a120_4, F.z), 0.0f);   // 0x5874
+        float3 s_out = float3(lmul(a120_4, S.x), lmul(a120_4, S.y), lmul(a120_4, S.z));
+        s_out = select(isfinite(s_out), s_out, float3(0.0f, 0.0f, 0.0f));
+        float3 t_out = none ? float3(0.0f, 0.0f, 0.0f) : select(isfinite(T), T, float3(1.0f, 1.0f, 1.0f));
+        float d_out = isfinite(D) ? D : (isfinite(K.z21) ? max(K.z21, 0.0f) : 0.0f);
+        float3 f_out = float3(lmul(a120_4, F.x), lmul(a120_4, F.y), lmul(a120_4, F.z));
+        f_out = select(isfinite(f_out), f_out, float3(0.0f, 0.0f, 0.0f));
+        o260[uint2(K.px, K.py)] = float4(s_out, 0.0f);            // 0x585c
+        o240[uint2(K.px, K.py)] = float4(t_out, 1.0f);            // 0x5864
+        o1c0[uint2(K.px, K.py)] = float4(d_out, 0.0f, 0.0f, 0.0f);// 0x586c
+        o220[uint2(K.px, K.py)] = float4(f_out, 0.0f);            // 0x5874
     }
 }
 

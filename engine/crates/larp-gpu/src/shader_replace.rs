@@ -182,6 +182,13 @@ struct Interface {
 
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
+    // The temporal GI replacement bakes in the portable heap's raw view and null slots.
+    if hash == "34fb51b8a0312e82"
+        && stage == "compute"
+        && (larp_shader::emit::view_heap_limit() != 999_999 || larp_shader::emit::view_title_limit() != 606_782)
+    {
+        return None;
+    }
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     files().get(&(hash.to_owned(), stage))
 }

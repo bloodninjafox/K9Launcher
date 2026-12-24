@@ -266,15 +266,24 @@ impl Spans {
     }
 }
 
+#[derive(Default)]
+struct CopyScratch {
+    places: Vec<(usize, u64, u64)>,
+    order: Vec<usize>,
+    usage: Vec<CopyUse>,
+    heap: Spans,
+}
+
 /// The last write to each destination byte within one send. The sources are
 /// immutable upload memory, the destination buffers do not alias, and no
 /// consumer can observe an intermediate write. Keep the original slice
 /// when nothing overlaps (the usual case).
-fn trim_copies<T: Copy>(copies: &[CopyUp<T>], places: &[(usize, u64, u64)], order: &mut Vec<usize>) -> Option<Vec<CopyUp<T>>> {
-    let usage = copy_conflicts(places, order)?;
+fn trim_copies<T: Copy>(copies: &[CopyUp<T>], scratch: &mut CopyScratch) -> Option<Vec<CopyUp<T>>> {
+    let CopyScratch { places, order, usage, heap: heap_spans } = scratch;
+    copy_conflicts(places, order, usage)?;
     // The graphics heap is appended last and accounts for most writes.
     let heap = places.last()?.0;
-    let mut heap_spans = Spans::default();
+    heap_spans.0.clear();
     let mut later: std::collections::HashMap<usize, Spans> = std::collections::HashMap::new();
     let mut kept = Vec::with_capacity(copies.len());
     for (i, &copy) in copies.iter().enumerate().rev() {
@@ -286,7 +295,7 @@ fn trim_copies<T: Copy>(copies: &[CopyUp<T>], places: &[(usize, u64, u64)], orde
             continue;
         }
         let spans = if places[i].0 == heap {
-            &mut heap_spans
+            &mut *heap_spans
         } else {
             later.entry(places[i].0).or_default()
         };
@@ -324,9 +333,11 @@ enum CopyUse {
 /// An isolated copy can neither cover nor meet another copy. Leave it in
 /// its original position, outside the span map. Allocate the flags only
 /// if the batch has a conflict. Keep empty copies on the general path.
-fn copy_conflicts(copies: &[(usize, u64, u64)], order: &mut Vec<usize>) -> Option<Vec<CopyUse>> {
+fn copy_conflicts(copies: &[(usize, u64, u64)], order: &mut Vec<usize>, usage: &mut Vec<CopyUse>) -> Option<()> {
     if copies.iter().any(|&(_, _, len)| len == 0) {
-        return Some(vec![CopyUse::Shared; copies.len()]);
+        usage.clear();
+        usage.resize(copies.len(), CopyUse::Shared);
+        return Some(());
     }
     if copies.windows(2).all(|w| {
         let (to, at, len) = w[0];
@@ -363,7 +374,8 @@ fn copy_conflicts(copies: &[(usize, u64, u64)], order: &mut Vec<usize>) -> Optio
         let next = copies[w[1]];
         to == next.0 && at.saturating_add(len) > next.1
     })?;
-    let mut usage = vec![CopyUse::Isolated; copies.len()];
+    usage.clear();
+    usage.resize(copies.len(), CopyUse::Isolated);
     // A long range can enclose many disjoint writes. Compare each with
     // the furthest end so far, even when its immediate neighbour ended.
     let mut furthest = order[first];
@@ -379,7 +391,7 @@ fn copy_conflicts(copies: &[(usize, u64, u64)], order: &mut Vec<usize>) -> Optio
             furthest = i;
         }
     }
-    Some(usage)
+    Some(())
 }
 
 /// The report's line of the copy queue, per frame: copies and
@@ -3552,8 +3564,8 @@ impl Drop for Deferred {
 ///    bottom-of-pipe write is known to satisfy, at an address a flight may
 ///    write ([`late_met`]);
 /// 5. the title blocks on a fence without an event;
-/// 6. the flights hold [`LATE_MOST`] host lists: it waits until there are
-///    fewer, not until there are none.
+/// 6. the flights hold [`LATE_MOST`] host lists (up to [`BURST_MOST`] with
+///    spare descriptors and video memory): wait until below the normal limit.
 ///
 /// What the title is told (bottom-of-pipe writes, fence values) is told
 /// when the card has really run the work, later than before and never
@@ -3774,6 +3786,9 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before.
 const LATE_MOST: usize = 256;
+// Allow one short burst before waiting for the normal limit again.
+const BURST_MOST: usize = LATE_MOST + 64;
+static BURST_SENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
@@ -5824,6 +5839,10 @@ fn late_line(frames: f64, gpu_ms: f64, slow_gpu: &mut crate::cardzones::SlowGpu)
     {
         let w: Vec<f64> = LATE_WAITED.iter().map(|w| w.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames).collect();
         slow_gpu.second(w[WHY_MOST], frames);
+        let bursts = BURST_SENDS.swap(0, Ordering::Relaxed);
+        if bursts > 0 {
+            tracing::info!(target: "larp_gpu::performance", bursts, "submissions continued above the normal list limit");
+        }
         if gpu_ms >= 4.0 {
             tracing::info!(
                 target: "larp_gpu::performance",
@@ -6620,17 +6639,18 @@ impl Host {
         // Reuse only integer scratch space. Never retain a resource or a
         // reference into a submitted list, and bound retention after bursts.
         thread_local! {
-            static SCRATCH: std::cell::Cell<(Vec<(usize, u64, u64)>, Vec<usize>)> =
-                const { std::cell::Cell::new((Vec::new(), Vec::new())) };
+            static SCRATCH: std::cell::Cell<CopyScratch> = std::cell::Cell::default();
         }
         let mut counts = [0u64; 2 * COPY_CLASSES];
         let trimmed = SCRATCH.with(|s| {
-            let (mut places, mut order) = s.take();
-            places.extend(copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)));
-            let trimmed = trim_copies(copies, &places, &mut order);
-            if places.capacity().max(order.capacity()) <= 32768 {
-                places.clear();
-                s.set((places, order));
+            let mut scratch = s.take();
+            scratch.places.extend(copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)));
+            let trimmed = trim_copies(copies, &mut scratch);
+            if scratch.places.capacity().max(scratch.order.capacity()) <= 32768
+                && scratch.heap.0.capacity() <= 4096 && scratch.usage.capacity() <= 32768
+            {
+                scratch.places.clear();
+                s.set(scratch);
             }
             trimmed
         });
@@ -8646,6 +8666,9 @@ impl Host {
     /// send's `kind` (a `SEND_` place of `crate::queues`). The send is
     /// marked for the compute queue's lists ([`Host::sends_signal`]).
     fn graphics_send(&self, kind: usize, touches: impl Fn(&Touch) -> bool) {
+        if crate::queues::one() {
+            return;
+        }
         self.sends_made.store(true, Ordering::Relaxed);
         let decided = self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
             let mut live = flights.iter().filter(|f| f.0 > waited);
@@ -8667,7 +8690,7 @@ impl Host {
     /// ([`Host::compute_lists`]), whatever ran on the graphics queue after
     /// it.
     fn sends_signal(&self, submitted: &mut [u64; 2], late: bool) {
-        if !self.sends_made.swap(false, Ordering::Relaxed) || !late {
+        if !self.sends_made.swap(false, Ordering::Relaxed) || !late || crate::queues::one() {
             return;
         }
         match self.signal(submitted, crate::queues::GRAPHICS) {
@@ -8768,10 +8791,12 @@ impl Host {
         else {
             return;
         };
-        self.order(GRAPHICS, shared, crate::queues::WHY_SHARED);
         if let Some((latest, found)) = untold {
-            let waited = self.order(GRAPHICS, latest, crate::queues::WHY_UNTOLD);
+            let why = if latest > shared { crate::queues::WHY_UNTOLD } else { crate::queues::WHY_SHARED };
+            let waited = self.order(GRAPHICS, latest.max(shared), why) && latest > shared;
             crate::queues::untold_textures(GRAPHICS, found, waited);
+        } else {
+            self.order(GRAPHICS, shared, crate::queues::WHY_SHARED);
         }
     }
 
@@ -8900,15 +8925,21 @@ impl Host {
                 sent_at: sent.sent_at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-            *flying >= LATE_MOST
+            *flying
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
-        if most {
+        let burst = (LATE_MOST..BURST_MOST).contains(&most)
+            && crate::frame::world_progress().is_some()
+            && crate::cardmem::room_for_lists() && crate::descriptor::host::room_for_lists();
+        if most >= LATE_MOST && !burst {
             // Until there are fewer, not until there are none.
             relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
         } else {
+            if burst {
+                BURST_SENDS.fetch_add(1, Ordering::Relaxed);
+            }
             LINE_MOVED.notify_one();
         }
         // (The lists of landed flights are reset by the lander, which each
@@ -9103,9 +9134,6 @@ impl Host {
         // ([`Host::graphics_send`], [`Host::graphics_lists`]). Compute
         // lists go behind the graphics queue's work they need, and no more
         // ([`Host::compute_lists`]).
-        if queue == crate::queues::GRAPHICS {
-            self.order(crate::queues::GRAPHICS, after[crate::queues::COMPUTE], crate::queues::WHY_TITLE);
-        }
         let floor = self.title_ordered(queue, after);
         crate::queues::submitted(queue);
         // A title list with a wait for earlier work (its setup lists): the
@@ -9120,8 +9148,14 @@ impl Host {
                 crate::queues::repeated(queue, repeat.syncs, repeat.worked);
             }
         }
-        if setup && queue == crate::queues::GRAPHICS {
-            self.order(crate::queues::GRAPHICS, submitted[crate::queues::COMPUTE], crate::queues::WHY_SETUP);
+        if queue == crate::queues::GRAPHICS {
+            use crate::queues::{COMPUTE, GRAPHICS, WHY_SETUP, WHY_TITLE};
+            // Both dependencies precede the first upload and use the same fence.
+            if setup && submitted[COMPUTE] > after[COMPUTE] {
+                self.order(GRAPHICS, submitted[COMPUTE], WHY_SETUP);
+            } else {
+                self.order(GRAPHICS, after[COMPUTE], WHY_TITLE);
+            }
         }
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
@@ -9401,7 +9435,9 @@ impl Host {
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
         // submission lock: the next on `queue` is this submission's first.)
-        let touch = late.then(|| Box::new(Touch::of(runs, card.as_ref(), &noted, submitted[queue])));
+        // With one direct queue, submission order already covers these cross-queue dependencies.
+        let touch = (late && !crate::queues::one())
+            .then(|| Box::new(Touch::of(runs, card.as_ref(), &noted, submitted[queue])));
         if let Some(t) = &touch {
             if queue == crate::queues::GRAPHICS {
                 self.graphics_lists(t, floor);
@@ -9911,6 +9947,24 @@ impl Host {
     }
 }
 
+#[test]
+#[ignore = "requires a D3D12 adapter"]
+fn idle_list_releases_all_card_copy_references() {
+    use std::sync::Arc;
+
+    let host = host().unwrap();
+    let list = host.new_closed_list().unwrap();
+    let (buffer, _) = host.upload_buffer(Pool::Upload, 65536).unwrap();
+    // This test only checks ownership. No commands use the buffer.
+    let copy = Arc::new(crate::shadow::Shadow::pieces(buffer.clone(), 0, 65536));
+    list.card_fills.lock().unwrap().push((buffer, 0, copy.clone(), 0, 4));
+    list.card_declared.lock().unwrap().push((copy.clone(), 0, 4));
+    list.card_closed.lock().unwrap().push((copy.clone(), 0, 4, copy.clone()));
+    assert_eq!(Arc::strong_count(&copy), 5);
+    list.release();
+    assert_eq!(Arc::strong_count(&copy), 1);
+}
+
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
@@ -10146,6 +10200,11 @@ impl HostList {
         self.pass_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // This recording has finished. An idle list must not pin the old
+        // render-target heap through a placed buffer after an upscaler switch.
+        self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.repeat.store(0, Ordering::Relaxed);
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // Every submission of the list has run: the buffer is free, and
@@ -11067,7 +11126,6 @@ impl HostList {
     /// atomics, at least two in a row for every clamp; in mapped memory on
     /// a card of its own each of them crosses the bus.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
-        self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
         let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
@@ -11077,9 +11135,6 @@ impl HostList {
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
-        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
-            return;
-        };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
         let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
@@ -11094,7 +11149,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            self.list7.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -12398,9 +12453,37 @@ fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
     if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
 }
 
-/// The flags of a present at interval 0 ([`TEARING`]).
-pub(crate) fn present_flags() -> DXGI_PRESENT {
-    if TEARING.load(Ordering::Relaxed) && !display::fullscreen() { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
+fn vsync_interval(value: Option<&str>) -> u32 {
+    match value {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    }
+}
+
+pub(crate) fn present_options() -> (u32, DXGI_PRESENT) {
+    static INTERVAL: OnceLock<u32> = OnceLock::new();
+    let interval = *INTERVAL.get_or_init(|| {
+        let interval = vsync_interval(std::env::var("LARP_VSYNC").ok().as_deref());
+        tracing::info!(interval, "VSync: requested DXGI present interval");
+        interval
+    });
+    let flags = if interval == 0 && TEARING.load(Ordering::Relaxed) && !display::fullscreen() {
+        DXGI_PRESENT_ALLOW_TEARING
+    } else {
+        DXGI_PRESENT(0)
+    };
+    (interval, flags)
+}
+
+#[cfg(test)]
+mod vsync_tests {
+    #[test]
+    fn supported_intervals_and_legacy_default() {
+        for (value, expected) in [(None, 0), (Some("0"), 0), (Some("1"), 1), (Some("2"), 2), (Some("3"), 0)] {
+            assert_eq!(super::vsync_interval(value), expected);
+        }
+    }
 }
 
 struct Presenter {
@@ -12517,8 +12600,7 @@ impl Plots {
 struct Meter {
     since: std::time::Instant,
     frames: u32,
-    #[cfg(feature = "diagnostics")]
-    copy_stats_frames: u64,
+    report_frames: u32,
     drawn: u64,
     logged: std::time::Instant,
     /// When the frame before was presented, and the times between
@@ -12538,12 +12620,11 @@ impl Meter {
         Meter {
             since: now,
             frames: 0,
-            #[cfg(feature = "diagnostics")]
-            copy_stats_frames: 0,
+            report_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
             presented: None,
-            intervals: Vec::new(),
+            intervals: Vec::with_capacity(320),
             slow_gpu: crate::cardzones::SlowGpu::default(),
             caption: None,
             plots: Plots::new(),
@@ -12602,10 +12683,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
-        #[cfg(feature = "diagnostics")]
-        {
-            self.copy_stats_frames += 1;
-        }
+        self.report_frames += 1;
         self.plots.frame();
         // Toggling takes the sampler lock. Drain presses here, outside the window procedure.
         if PERF_PRESSES.load(Ordering::Relaxed) != 0 {
@@ -12870,12 +12948,14 @@ impl Meter {
                     per_frame(6) / 1e3
                 );
             }
-            crate::made::log(frames);
-            crate::allocators::log(frames);
-            crate::rt::log_cache(frames);
+            // These counters span the whole report, unlike the one-second caption.
+            let report_frames = f64::from(std::mem::take(&mut self.report_frames));
+            crate::made::log(report_frames);
+            crate::allocators::log(report_frames);
+            crate::rt::log_cache(report_frames);
             {
-                let why = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames);
-                let freed = [0, 1].map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                let why = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / report_frames);
+                let freed = [0, 1].map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / report_frames);
                 // The sweep is a diagnostics build's (`crate::draw`'s pass).
                 #[cfg(feature = "diagnostics")]
                 let sweep = {
@@ -12949,7 +13029,7 @@ impl Meter {
             }
             #[cfg(feature = "diagnostics")]
             {
-                crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
+                crate::copystat::log(report_frames);
                 let reports = ON_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 for report in reports {
                     report();
@@ -13026,10 +13106,14 @@ impl Host {
             return None;
         };
         // Inspect the supplied planes before unsupported formats are filtered out.
-        let scene_size = if scene_output_requested() && let [ui] = over {
+        // A 4K HUD must not make DLSS-G stretch a native 1440p scene to
+        // 4K and then have the desktop shrink it back to the same monitor.
+        let native_dlss = !scene_output_requested() && present_reduced()
+            && (desc.Width, desc.Height) == (2560, 1440) && crate::dlssfg::dlss_present();
+        let scene_size = if (scene_output_requested() || native_dlss) && let [ui] = over {
             // SAFETY: the caller retains this plane through the whole present.
             let ui = unsafe { ui.texture.GetDesc() };
-            scene_output_size(&desc, &ui, crate::dlssfg::asked(), crate::dlssfg::generated_each(), crate::dlssfg::apex_present())
+            scene_output_size(&desc, &ui, crate::dlssfg::asked(), crate::dlssfg::generated_each(), native_dlss || crate::dlssfg::apex_present())
         } else {
             None
         };
@@ -13057,14 +13141,17 @@ impl Host {
         // multiple of it ([`shown_size`]).
         let hwnd = presenter.as_ref().map(|p| p.hwnd).or_else(title_window);
         let current = presenter.as_ref().map(|p| (p.width, p.height));
-        let choose_size = |client, current| scene_size.unwrap_or_else(|| shown_size(picture, client, current));
+        let choose_size = |client, current| {
+            scene_size.filter(|&size| !native_dlss || native_scene_fits(size, client, current))
+                .unwrap_or_else(|| shown_size(picture, client, current))
+        };
         let (mut width, mut height) = choose_size(hwnd.and_then(client_size), current);
-        if scene_size.is_some() {
+        if scene_size == Some((width, height)) {
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !SAID.swap(true, Ordering::Relaxed) {
                 tracing::info!(
                     scene = ?own, ui = ?picture, scene_format = desc.Format.0, ui_view = ?over.first().map(|p| p.1.0), frame,
-                    "present: separate 4K UI composited at scene resolution (LARP_PRESENT_SIZE=scene)"
+                    native_dlss, "present: separate 4K UI composited at scene resolution"
                 );
             }
         } else if (width, height) != picture {
@@ -13265,8 +13352,8 @@ impl Host {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
                 }
                 for plane in &over {
-                    if scene_size == Some((2560, 1440))
-                        && crate::planes::try_ui_box(self, list, &back, format, &plane.0.texture, plane.1)
+                    if (width, height) == (2560, 1440) && scene_size == Some((width, height))
+                        && crate::planes::try_ui_box(self, list, &back, format, &plane.0.texture, plane.1, native_dlss)
                     {
                         continue;
                     }
@@ -13331,8 +13418,8 @@ impl Host {
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
-                let flags = present_flags();
-                let result = reflex.present(|| p.swap_chain.Present(0, flags));
+                let (interval, flags) = present_options();
+                let result = reflex.present(|| p.swap_chain.Present(interval, flags));
                 let returned = std::time::Instant::now();
                 let shown = presented(result);
                 if flown != 0 {
@@ -13445,6 +13532,10 @@ impl Host {
     }
 }
 
+fn native_scene_fits(scene: (u32, u32), client: Option<(u32, u32)>, current: Option<(u32, u32)>) -> bool {
+    client.filter(|&(w, h)| w >= 320 && h >= 180).or(current) == Some(scene)
+}
+
 /// Keep the title's separate UHD interface intact, but sample it onto the
 /// scene-sized swap chain. Unknown layouts retain the usual largest plane.
 fn scene_output_size(
@@ -13452,7 +13543,7 @@ fn scene_output_size(
     ui: &D3D12_RESOURCE_DESC,
     asked: u32,
     generated: u32,
-    apex: bool,
+    native_fg: bool,
 ) -> Option<(u32, u32)> {
     let plain = |d: &D3D12_RESOURCE_DESC| {
         d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -13462,8 +13553,7 @@ fn scene_output_size(
             && d.SampleDesc.Quality == 0
             && !d.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
     };
-    // Apex sizes its model from the swap chain. Keep the UHD UI out of that decision.
-    if ((asked != 0 || generated != 0) && !(apex && (scene.Width, scene.Height) == (2560, 1440)))
+    if ((asked != 0 || generated != 0) && !(native_fg && (scene.Width, scene.Height) == (2560, 1440)))
         || !plain(scene) || !plain(ui)
         || !matches!((scene.Width, scene.Height), (2560, 1440) | (1920, 1080))
         || (ui.Width, ui.Height) != (3840, 2160)
@@ -14781,6 +14871,19 @@ mod shown_size_tests {
     }
 
     #[test]
+    fn native_scene_requires_matching_client_and_survives_minimize() {
+        use super::native_scene_fits;
+        let qhd = (2560, 1440);
+        assert!(native_scene_fits(qhd, Some(qhd), None));
+        assert!(native_scene_fits(qhd, None, Some(qhd)));
+        assert!(native_scene_fits(qhd, Some((1, 1)), Some(qhd)));
+        assert!(!native_scene_fits(qhd, None, None));
+        for other in [(3840, 2160), (1920, 1080), (2560, 1080)] {
+            assert!(!native_scene_fits(qhd, Some(other), Some(qhd)));
+        }
+    }
+
+    #[test]
     fn a_4k_picture_in_a_1080p_window_is_presented_halved() {
         assert_eq!(reduced((3840, 2160), (1920, 1080)), (1920, 1080));
         // A window a little smaller than the screen: still halved, the
@@ -14805,11 +14908,14 @@ mod copy_runs_tests {
     use super::{CopyClass, CopyUp, CopyUse};
 
     fn copy_conflicts(places: &[(usize, u64, u64)]) -> Option<Vec<CopyUse>> {
-        super::copy_conflicts(places, &mut Vec::new())
+        let mut usage = Vec::new();
+        super::copy_conflicts(places, &mut Vec::new(), &mut usage)?;
+        Some(usage)
     }
 
     fn trim_copies<T: Copy>(copies: &[CopyUp<T>], places: &[(usize, u64, u64)]) -> Option<Vec<CopyUp<T>>> {
-        super::trim_copies(copies, places, &mut Vec::new())
+        let mut scratch = super::CopyScratch { places: places.to_vec(), ..Default::default() };
+        super::trim_copies(copies, &mut scratch)
     }
 
     fn uploads(places: &[(usize, u64, u64)]) -> Vec<CopyUp<usize>> {
@@ -14878,6 +14984,26 @@ mod copy_runs_tests {
         assert_eq!(copy_conflicts(&empty), Some(vec![Shared; empty.len()]));
         check_bytes(&copies);
         check_bytes(&empty);
+    }
+
+    #[test]
+    fn reused_copy_scratch_forgets_prior_destinations_and_conflicts() {
+        let mut scratch = super::CopyScratch::default();
+        for batch in [
+            &[(1, 0, 128), (1, 16, 8), (1, 64, 8)][..],
+            &[(1, 0, 64), (1, 64, 64)],
+            &[(1, 0, 0), (1, 2, 12)],
+            &[(1, 0, 16), (1, 0, 8), (2, 0, 16)],
+            &[(1, 8, 32), (1, 0, 24)],
+        ] {
+            let copies = uploads(batch);
+            scratch.places.clear();
+            scratch.places.extend_from_slice(batch);
+            let plan = super::trim_copies(&copies, &mut scratch);
+            let summary = |v: Vec<CopyUp<usize>>| v.into_iter()
+                .map(|c| (c.to, c.from, c.at, c.offset, c.len)).collect::<Vec<_>>();
+            assert_eq!(plan.map(summary), trim_copies(&copies, batch).map(summary));
+        }
     }
 
     #[test]

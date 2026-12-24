@@ -3207,13 +3207,7 @@ impl<'a> Lower<'a> {
         // value" loop (the wave's minimum, then the lanes that hold it) serves every
         // lane however the lanes are divided into waves. A sum, a bit reduction or a
         // prefix would be of part of a console wave: still refused.
-        if self.mask_data == MaskData::None
-            && (prefix.is_some()
-                || !matches!(
-                    op,
-                    Op::MinU | Op::MaxU | Op::MinI | Op::MaxI | Op::MinF | Op::MaxF
-                ))
-        {
+        if self.mask_data == MaskData::None && (prefix.is_some() || !wave_extremum(op)) {
             return Err("a wave reduction in a mesh shader");
         }
         let c = self.cur;
@@ -3276,14 +3270,21 @@ impl<'a> Lower<'a> {
                     _ => (3, 0),
                 };
                 let (k, u) = (self.s.m.i8(code), self.s.m.i8(unsigned));
-                self.s.op(
+                let result = self.s.op(
                     c,
                     &format!("waveActiveOp.{sfx}"),
                     Attr::NoUnwind,
                     ty,
                     119,
                     &[arg, k, u],
-                )
+                );
+                // A loop selecting the next minimum or maximum must make
+                // progress even when only pixel helper lanes remain.
+                if wave_extremum(op) {
+                    self.helper_reads_own(arg, result)
+                } else {
+                    result
+                }
             }
         };
         // two host waves of 32 hold the console's 64 lanes: their results combine
@@ -4982,6 +4983,23 @@ impl<'a> Lower<'a> {
         let sign = self.s.m.bin(c, Bin::And, t, m);
         let m = k(self, 0x7FFF_FFFF);
         let a = self.s.m.bin(c, Bin::And, x, m);
+        // Only opt in after checking the device's legacy conversion for round-toward-zero.
+        // NaNs must keep the source sign and upper payload even on drivers that canonicalize.
+        static RTZ_CHECKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if (rtz || exact) && host_nvidia()
+            && *RTZ_CHECKED.get_or_init(|| std::env::var("LARP_F16_RTZ_CHECKED").is_ok_and(|v| v == "1"))
+        {
+            let bits = self.s.op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
+            let inf = k(self, 0x7F80_0000);
+            let nan = self.s.m.cmp(c, pred::IUGT, a, inf);
+            let top = self.s.m.bin(c, Bin::LShr, x, k13);
+            let mask = k(self, 0x1FF);
+            let payload = self.s.m.bin(c, Bin::And, top, mask);
+            let quiet = k(self, 0x7E00);
+            let special = self.s.m.bin(c, Bin::Or, sign, quiet);
+            let special = self.s.m.bin(c, Bin::Or, special, payload);
+            return self.s.m.select(c, nan, special, bits);
+        }
         // Normal halves: the exponent rebased, the mantissa rounded (not for exact ones).
         let bias = k(self, 0x3800_0000);
         let rebased = self.s.m.bin(c, Bin::Sub, a, bias);
@@ -8143,6 +8161,33 @@ impl<'a> Lower<'a> {
         }
     }
 
+    // A scalar load reads up to sixteen consecutive dwords from one raw SRV.
+    fn raw_smem(&mut self, h: V, addr: V, shift: Option<V>, count: u32) -> [V; 16] {
+        let c = self.cur;
+        let fixed = host_nvidia() && fixed_smem(self.s.m.int_value(addr), count);
+        let width = if fixed { count.min(4) } else { 1 };
+        let mask = self.s.m.i8((1 << width) - 1);
+        let undef = self.s.m.undef(self.s.t.i32);
+        let align = self.s.m.i32(4);
+        let mut words = [addr; 16];
+        for k in (0..count).step_by(width as usize) {
+            let offset = self.s.m.i32(4 * k);
+            let at = self.s.m.bin(c, Bin::Add, addr, offset);
+            let at = match shift {
+                Some(bias) if fixed => self.s.m.bin(c, Bin::Add, at, bias),
+                Some(bias) => self.shifted(at, bias),
+                None => at,
+            };
+            let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139,
+                &[h, at, undef, mask, align]);
+            for lane in 0..width {
+                let x = self.s.m.extract(c, r, lane);
+                words[(k + lane) as usize] = self.as_int(x);
+            }
+        }
+        words
+    }
+
     fn smem(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
         let Fields::Smem {
             data,
@@ -8225,29 +8270,8 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            let mut raw = Vec::new();
-            for k in 0..count {
-                let b = self.cur;
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    b,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
-                raw.push((x, zero));
-            }
+            let words = self.raw_smem(h, addr, shift, count);
+            let raw: Vec<_> = words[..count as usize].iter().map(|&x| (x, zero)).collect();
             let raw = self.end_guarded(at, &raw);
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
             let at = self.begin_guarded(Some(other));
@@ -8270,25 +8294,8 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            for k in 0..count {
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
+            let words = self.raw_smem(h, addr, shift, count);
+            for (k, &x) in words[..count as usize].iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
@@ -12594,10 +12601,8 @@ impl<'a> Lower<'a> {
         } else {
             r
         };
-        // The material mask pass sets stencil bit 2 (no ray) where its roughness and view
-        // term is above an interleaved gradient noise. With the title's reflection denoiser
-        // disabled for Ray Reconstruction, those dithered holes are not filled by any pass and create
-        // grainy steep-angle floor reflections, so keep bit 2 only where the term reaches 1.
+        // The legacy RR cutoff suppresses grain but produces hard edges on worn surfaces.
+        // By default keep the title's noise comparison, independent of the sparse ray budget.
         let r = if self.reflection_dither
             && super::REFLECTION_DITHER_TESTS.contains(&inst.machine.offset)
             && inst.name() == "v_cmp_gt_f32"
@@ -15376,6 +15381,45 @@ const RCP_CARRIERS: &[&str] = &[
     "v_min_f32",
     "v_max_f32",
 ];
+
+// A raw slot adds 0, 4, 8 or 12 bytes. A table entry can instead name a
+// dword in the fed heap, bounded by CONSTANTS_REACH (HostHeap::heap_offset).
+// Keep per-word overflow protection unless the whole span fits every bias.
+fn fixed_smem(addr: Option<i64>, count: u32) -> bool {
+    let Some(start) = addr.and_then(|n| u32::try_from(n).ok()) else { return false };
+    start.is_multiple_of(4)
+        && u64::from(start) + super::shader::CONSTANTS_REACH + u64::from(count) * 4 <= 1 << 32
+}
+
+#[test]
+fn fixed_smem_checks_the_last_dword_including_the_view_shift() {
+    assert!(!fixed_smem(None, 4));
+    assert!(!fixed_smem(Some(-4), 4));
+    assert!(!fixed_smem(Some(2), 4));
+    assert!(!fixed_smem(Some(0xffff_fffc), 1));
+    for n in [1, 2, 4, 8, 16] {
+        let last = (1i64 << 32) - super::shader::CONSTANTS_REACH as i64 - 4 * i64::from(n);
+        assert!(fixed_smem(Some(0), n));
+        assert!(fixed_smem(Some(last), n));
+        assert!(!fixed_smem(Some(last + 4), n));
+    }
+}
+
+fn wave_extremum(op: super::wave::Op) -> bool {
+    use super::wave::Op;
+    matches!(op, Op::MinU | Op::MaxU | Op::MinI | Op::MaxI | Op::MinF | Op::MaxF)
+}
+
+#[test]
+fn only_min_and_max_reductions_need_helper_lane_fallback() {
+    use super::wave::Op;
+    for op in [Op::MinU, Op::MaxU, Op::MinI, Op::MaxI, Op::MinF, Op::MaxF] {
+        assert!(wave_extremum(op), "{op:?}");
+    }
+    for op in [Op::AddU, Op::AddF, Op::AddH, Op::Or, Op::And, Op::Xor] {
+        assert!(!wave_extremum(op), "{op:?}");
+    }
+}
 
 /// Immediate sampler words 0 and 2 take a point sample by rounding, from one
 /// level: truncation bit clear, point magnification and minification, and a

@@ -330,6 +330,11 @@ fn coherent(base: usize, len: usize, protect: u32) {
 /// write-combined heap committed as it is used (`crate::wcdemand`) stays
 /// one of them: a read outside a live allocation commits its page.
 static COMMITTED: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+
+pub(crate) fn committed_heaps() -> Vec<(usize, usize)> {
+    COMMITTED.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// Whether [`COMMITTED`] holds any range.
 static ANY_COMMITTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

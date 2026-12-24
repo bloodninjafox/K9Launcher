@@ -29,7 +29,7 @@ const KERNEL_PAGE: usize = 4096;
 struct Journal {
     /// Numbers the askings; 0 is "never".
     asked: u64,
-    /// Page number → the asking that last found it written.
+    /// Page number â†’ the asking that last found it written.
     written: BTreeMap<usize, u64>,
     /// Room for the kernel's answer.
     found: Vec<usize>,
@@ -69,43 +69,63 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     let _zone = larp_tracy::zone!("write watch: ask ahead");
-    let mut pieces: Vec<(usize, usize)> = ranges
-        .iter()
-        .filter(|r| r.0 < r.1)
-        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
-        .collect();
-    // Known views would fail the asking of every run they are in: left to
-    // `writes`, which guards them.
-    {
-        let g = guards();
+    ask_ranges(ranges, false);
+}
+
+// Adapted from larp-more-better v0.8.1. Reuse scratch space outside the
+// journal lock and publish both passes under the same generation.
+thread_local! {
+    static ASK_PIECES: std::cell::RefCell<Vec<(usize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn ask_ranges(ranges: &[(usize, usize)], keep: bool) {
+    ASK_PIECES.with_borrow_mut(|pieces| {
+        pieces.clear();
+        pieces.extend(ranges.iter().filter(|r| r.0 < r.1)
+            .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE))));
         let before = pieces.len();
-        pieces.retain(|p| !known_view(&g, p.0));
+        {
+            let g = guards();
+            pieces.retain(|p| !known_view(&g, p.0));
+        }
         for _ in pieces.len()..before {
             crate::vmcalls::spared();
         }
-    }
-    if pieces.len() < 2 {
-        return;
-    }
-    pieces.sort_unstable();
-    let mut j = journal();
-    // The submission's one asking stands ([`ask_once`]): what it does not
-    // hold is left to `writes`.
-    if j.kept {
-        return;
-    }
-    let j = &mut *j;
-    j.asked += 1;
-    j.ahead_asked = j.asked;
-    j.ahead.clear();
-    let mut i = 0;
-    while i < pieces.len() {
-        let k = run_end(&pieces, i);
-        ask_run(j, &pieces[i..k]);
-        i = k;
-    }
-    #[cfg(feature = "diagnostics")]
-    calls::covering(&j.ahead, ranges);
+        if !keep && pieces.len() < 2 {
+            return;
+        }
+        pieces.sort_unstable();
+        let mut j = journal();
+        if !keep && j.kept {
+            return;
+        }
+        let j = &mut *j;
+        j.asked += 1;
+        j.ahead_asked = j.asked;
+        j.ahead.clear();
+        let mut i = 0;
+        while i < pieces.len() {
+            let k = run_end(pieces, i);
+            ask_run(j, &pieces[i..k]);
+            i = k;
+        }
+        normalize_ahead(&mut j.ahead);
+        if keep {
+            // Isolated ranges stay valid across the submission's flushes.
+            // A refused chunk must never mark the unqueried tail as covered.
+            for &(first, last) in pieces.iter() {
+                if !ahead_covers(&j.ahead, first, last)
+                    && let Some((a, b)) = ask_capped(j, first, last)
+                {
+                    insert_ahead_run(&mut j.ahead, a, b);
+                }
+            }
+        }
+        j.kept = keep && !j.ahead.is_empty();
+        #[cfg(feature = "diagnostics")]
+        calls::covering(&j.ahead, ranges);
+    });
 }
 
 /// Since the last frame line: the kernel askings that took a millisecond
@@ -161,37 +181,7 @@ pub(crate) fn ask_ahead_done() {
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     let _zone = larp_tracy::zone!("write watch: one asking");
     ask_once_end();
-    ask_ahead(ranges);
-    let mut j = journal();
-    let j = &mut *j;
-    if j.ahead.is_empty() {
-        // `ask_ahead` asked nothing (fewer than two ranges).
-        j.asked += 1;
-        j.ahead_asked = j.asked;
-    }
-    // `ask_ahead` leaves a range that lies alone to `writes`, which asks
-    // once per flush: with one asking for the submission that was every
-    // such range asked again at each of its 70 flushes (one run: 2,300
-    // askings a frame with the switch on, as without it). They are asked
-    // here, once; what is not write-watched stays with `writes`.
-    for &(start, end) in ranges {
-        if start >= end {
-            continue;
-        }
-        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if known_view(&guards(), first) {
-            crate::vmcalls::spared();
-            continue;
-        }
-        if !j.ahead.iter().any(|&(a, b)| a <= first && last <= b)
-            && let Some((a, b)) = ask_capped(j, first, last)
-        {
-            j.ahead.push((a, b));
-        }
-    }
-    j.kept = !j.ahead.is_empty();
-    #[cfg(feature = "diagnostics")]
-    calls::covering(&j.ahead, ranges);
+    ask_ranges(ranges, true);
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
@@ -334,53 +324,75 @@ fn note_page(written: &mut BTreeMap<usize, u64>, page: usize, now: u64) {
     }
 }
 
-/// Whether the spans `ahead` cover every page of `[first, last)`.
-fn union_covers(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
-    if first >= last || ahead.is_empty() {
-        return false;
+/// Sorts and merges overlapping or adjacent `[first, last)` page runs in
+/// `ahead` so `ahead_covers` can answer queries in O(log K) via binary search.
+/// Merging is sound because every run in `ahead` was queried under the same
+/// `Journal::ahead_asked` timestamp, so the union of `ahead` is the exact set
+/// of pages whose `Journal::written` entries are current for `ahead_asked`.
+fn normalize_ahead(ahead: &mut Vec<(usize, usize)>) {
+    if ahead.len() <= 1 {
+        return;
     }
-    let mut at = first;
-    loop {
-        let next = ahead.iter().filter(|&&(a, b)| a <= at && b > at).map(|&(_, b)| b).max();
-        match next {
-            Some(b) if b >= last => return true,
-            Some(b) => at = b,
-            None => return false,
+    ahead.sort_unstable();
+    let mut write = 0usize;
+    for read in 1..ahead.len() {
+        let (start, end) = ahead[read];
+        if start <= ahead[write].1 {
+            ahead[write].1 = ahead[write].1.max(end);
+        } else {
+            write += 1;
+            ahead[write] = (start, end);
+        }
+    }
+    ahead.truncate(write + 1);
+}
+
+/// Inserts `[first, last)` into an already-normalized (sorted, disjoint,
+/// non-adjacent) `ahead` vector, merging any overlapping or adjacent runs in
+/// place so `ahead_covers` remains valid immediately after every insert.
+fn insert_ahead_run(ahead: &mut Vec<(usize, usize)>, mut first: usize, mut last: usize) {
+    if first >= last {
+        return;
+    }
+    // First index whose end >= first (could overlap or touch on the left).
+    let lo = ahead.partition_point(|&(_, b)| b < first);
+    let mut hi = lo;
+    while hi < ahead.len() && ahead[hi].0 <= last {
+        first = first.min(ahead[hi].0);
+        last = last.max(ahead[hi].1);
+        hi += 1;
+    }
+    if lo == hi {
+        ahead.insert(lo, (first, last));
+    } else {
+        ahead[lo] = (first, last);
+        if hi > lo + 1 {
+            ahead.drain(lo + 1..hi);
         }
     }
 }
 
-/// The page ranges of `[first, last)` that no span of `ahead` covers, in order.
+/// Whether the normalized (sorted, disjoint) page runs in `ahead` cover
+/// `[first, last)`.
+#[inline]
+fn ahead_covers(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
+    let i = ahead.partition_point(|&(a, _)| a <= first);
+    i > 0 && first < last && last <= ahead[i - 1].1
+}
+
+/// Gaps in a normalized set of page ranges, including a refused tail.
 fn uncovered(ahead: &[(usize, usize)], first: usize, last: usize) -> Vec<(usize, usize)> {
-    if first >= last {
-        return Vec::new();
-    }
-    let mut cover: Vec<(usize, usize)> = ahead
-        .iter()
-        .filter(|&&(a, b)| a < last && b > first)
-        .map(|&(a, b)| (a.max(first), b.min(last)))
-        .collect();
-    if cover.is_empty() {
-        return vec![(first, last)];
-    }
-    cover.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::new();
-    for (a, b) in cover {
-        if let Some(last) = merged.last_mut()
-            && a <= last.1
-        {
-            last.1 = last.1.max(b);
-        } else {
-            merged.push((a, b));
-        }
-    }
     let mut gaps = Vec::new();
     let mut at = first;
-    for (a, b) in merged {
+    let i = ahead.partition_point(|&(_, b)| b <= first);
+    for &(a, b) in &ahead[i..] {
+        if a >= last {
+            break;
+        }
         if a > at {
             gaps.push((at, a));
         }
-        at = at.max(b);
+        at = b;
     }
     if at < last {
         gaps.push((at, last));
@@ -388,18 +400,17 @@ fn uncovered(ahead: &[(usize, usize)], first: usize, last: usize) -> Vec<(usize,
     gaps
 }
 
-/// What [`writes`] would say of `[start, end)` from the journal alone, if
-/// the range lies in one asked ahead ([`ask_ahead`], [`ask_once`]): the
-/// pages written since tracking began and the asking that last found each
-/// written, with the number of the asking that stands (as [`writes`] gives
-/// it). `None` if the kernel would have to be asked.
-pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+/// Query copied-page timestamps without allocating a temporary list.
+/// The predicate runs under the journal lock and must not acquire locks.
+pub(crate) fn asked_any(
+    start: usize,
+    end: usize,
+    mut pred: impl FnMut(usize, u64) -> bool,
+) -> Option<bool> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
-        .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+    ahead_covers(&j.ahead, first, last)
+        .then(|| j.written.range(first..last).any(|(&p, &w)| pred(p, w)))
 }
 
 /// Asks the kernel for the written pages of `[first, last)` and notes them
@@ -473,7 +484,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     let j = &mut *j;
     // Asked ahead: the journal has every page, including when the asking
     // was several capped pieces of one range.
-    if union_covers(&j.ahead, first, last) {
+    if ahead_covers(&j.ahead, first, last) {
         return Some((
             j.ahead_asked,
             j.written.range(first..last).map(|(&p, &w)| (p, w)).collect(),
@@ -481,7 +492,8 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     }
     // Part of the range was asked (a piece the kernel refused stopped the
     // walk). Ask only the rest, so pages already reset stay in the journal.
-    if j.ahead.iter().any(|&(a, b)| a < last && b > first) {
+    let i = j.ahead.partition_point(|&(_, b)| b <= first);
+    if j.ahead.get(i).is_some_and(|&(a, _)| a < last) {
         j.asked += 1;
         let now = j.asked;
         for (a, b) in uncovered(&j.ahead, first, last) {
@@ -541,7 +553,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     j.asked += 1;
     let now = j.asked;
     let pages = j.found[..count].iter().map(|&at| at / PAGE).chain(guarded);
-    for page in pages.collect::<Vec<_>>() {
+    for page in pages {
         note_page(&mut j.written, page, now);
     }
     Some((
@@ -565,14 +577,14 @@ struct Guards {
     /// the copy can skip hundreds of MB of failing kernel reads per world frame.
     absent: BTreeSet<usize>,
     /// Other addresses of guarded blocks' bytes, made read-only with them:
-    /// alias block → the guarded blocks whose bytes it shows. The title
+    /// alias block â†’ the guarded blocks whose bytes it shows. The title
     /// maps some physical pages twice and writes them through the other
     /// address (Bink decodes its video planes 0x600000000 below the
     /// textures the GPU samples); guarding only the texture's address saw
     /// none of those writes, and the planes changed only at the hash every
     /// eighth frame (three decode slots shown in turn, two of them stale).
     alias: BTreeMap<usize, BTreeSet<usize>>,
-    /// Guarded block → its alias blocks (the reverse of `alias`).
+    /// Guarded block â†’ its alias blocks (the reverse of `alias`).
     alias_of: BTreeMap<usize, BTreeSet<usize>>,
     /// Blocks found to be view memory by a guarding,
     /// kept until the runtime maps or unmaps them ([`title_memory_remapped`]).
@@ -1964,10 +1976,36 @@ mod tests {
         assert_eq!(super::walk_capped(0, 10, 4, |_, _| true), Some((0, 10)));
         assert_eq!(super::walk_capped(0, 10, 4, |_, _| false), None);
         let ahead = [span.unwrap()];
-        assert!(super::union_covers(&ahead, 0, 4));
-        assert!(!super::union_covers(&ahead, 0, 10));
+        assert!(super::ahead_covers(&ahead, 0, 4));
+        assert!(!super::ahead_covers(&ahead, 0, 10));
         assert_eq!(super::uncovered(&ahead, 0, 10), vec![(4, 10)]);
         assert!(super::uncovered(&[(0, 4), (4, 10)], 0, 10).is_empty());
-        assert!(super::union_covers(&[(0, 4), (4, 10)], 0, 10));
+        let mut both = vec![(4, 10), (0, 4)];
+        super::normalize_ahead(&mut both);
+        assert!(super::ahead_covers(&both, 0, 10));
+    }
+
+    #[test]
+    fn ahead_matches_page_coverage_after_each_insert() {
+        let mut runs = vec![(14, 16), (1, 4), (1, 3), (3, 4), (7, 9), (8, 10)];
+        let mut pages = [false; 20];
+        for &(a, b) in &runs {
+            pages[a..b].fill(true);
+        }
+        super::normalize_ahead(&mut runs);
+        for (a, b) in [(0, 0), (2, 3), (13, 14), (4, 7), (0, 1), (17, 20), (8, 18)] {
+            super::insert_ahead_run(&mut runs, a, b);
+            pages[a..b].fill(true);
+            assert!(runs.windows(2).all(|w| w[0].1 < w[1].0));
+            for first in 0..=pages.len() {
+                for last in first..=pages.len() {
+                    let expected = first < last && pages[first..last].iter().all(|&p| p);
+                    assert_eq!(super::ahead_covers(&runs, first, last), expected);
+                    let gaps = super::uncovered(&runs, first, last);
+                    let missing = gaps.into_iter().flat_map(|(a, b)| a..b);
+                    assert!(missing.eq((first..last).filter(|&p| !pages[p])));
+                }
+            }
+        }
     }
 }

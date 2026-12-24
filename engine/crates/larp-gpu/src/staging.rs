@@ -51,7 +51,7 @@ struct Arena {
     data: *mut u8,
     /// Bytes cut since it was last (re)started.
     used: u64,
-    /// Pieces cut and not yet taken by a submission.
+    /// Pieces not yet taken by a submission, including any extensions.
     waiting: u32,
     /// The highest submission that took a piece of it: it is used again
     /// once that one has finished and nothing waits in it.
@@ -166,6 +166,23 @@ impl Staging {
         Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
     }
 
+    /// Extend a piece still held by the same unsent batch. All of its ranges
+    /// retire together, so the original waiting count and resource suffice.
+    pub(crate) fn extend_pending(&mut self, i: usize, len: u64) -> Option<(u64, *mut u8)> {
+        if self.current != Some(i) || len > ARENA_PIECE_MOST {
+            return None;
+        }
+        let a = &mut self.arenas[i];
+        let at = a.used;
+        let end = at + len.max(1).next_multiple_of(16);
+        if end > ARENA || a.waiting == 0 {
+            return None;
+        }
+        a.used = end;
+        // SAFETY: this tail is within the mapping and has never been handed out.
+        Some((at, unsafe { a.data.add(at as usize) }))
+    }
+
     /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by
     /// submission `number`: the arena is used again once that one has
     /// finished. Nothing for a buffer of its own.
@@ -248,6 +265,44 @@ mod tests {
         DONE.store(4, Ordering::Relaxed);
         assert!(pool.cut(16).is_err(), "last copy incomplete");
         DONE.store(5, Ordering::Relaxed);
+        assert_eq!(pool.cut(16).ok().unwrap().offset, 0);
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 adapter"]
+    fn extensions_share_one_pending_piece_but_never_cross_a_fence() {
+        static DONE: AtomicU64 = AtomicU64::new(0);
+        let mut pool = Staging::new("pending upload test", |_, _| {}, 0, || DONE.load(Ordering::Relaxed));
+        let mut made = pool.cut(3).err().unwrap().make();
+        let first = pool.cut_from(3, &mut made).ok().unwrap();
+        let i = first.arena.unwrap();
+        assert!(pool.extend_pending(i, ARENA_PIECE_MOST + 1).is_none());
+        let (offset, data) = pool.extend_pending(i, 17).unwrap();
+        assert_eq!(offset, 16);
+        assert_eq!(data, first.data.wrapping_add(16));
+        assert_eq!(pool.arenas[i].used, 48);
+        assert_eq!(pool.arenas[i].waiting, 1);
+        for _ in 0..3 {
+            pool.extend_pending(i, ARENA_PIECE_MOST).unwrap();
+        }
+        assert!(pool.extend_pending(i, ARENA_PIECE_MOST).is_none());
+        pool.taken(Some(i), 4);
+        assert!(pool.extend_pending(i, 1).is_none());
+        assert!(pool.cut(ARENA_PIECE_MOST).is_err());
+        DONE.store(4, Ordering::Relaxed);
+        let earlier = pool.cut(ARENA_PIECE_MOST).ok().unwrap();
+        assert_eq!(earlier.offset, 0);
+        pool.extend_pending(i, ARENA_PIECE_MOST).unwrap();
+        let second = pool.cut(ARENA_PIECE_MOST).ok().unwrap();
+        assert_eq!((second.arena, second.offset), (Some(i), 2 * ARENA_PIECE_MOST));
+        assert_eq!(pool.extend_pending(i, ARENA_PIECE_MOST).unwrap().0, 3 * ARENA_PIECE_MOST);
+        assert_eq!(pool.arenas[i].waiting, 2);
+        pool.taken(second.arena, 8);
+        DONE.store(7, Ordering::Relaxed);
+        assert!(pool.cut(16).is_err());
+        pool.taken(earlier.arena, 6);
+        assert!(pool.cut(16).is_err(), "the later fence must survive out-of-order retirement");
+        DONE.store(8, Ordering::Relaxed);
         assert_eq!(pool.cut(16).ok().unwrap().offset, 0);
     }
 }

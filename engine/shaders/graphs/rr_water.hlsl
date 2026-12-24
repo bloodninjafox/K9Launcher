@@ -64,9 +64,8 @@ void Repair(DispatchNodeInputRecord<Missing> input, uint3 tid : SV_DispatchThrea
     int2 step = full ? int2(1, 1) : int2(2, 2);
     int2 center = full ? int2(id.xy) : int2(id.xy >> 1);
     bool has_owner = (flags & 2u) != 0u;
-    // Half-grid rays use bit 29 for skipped cells but do not require the full-grid trace bit.
-    uint mask_bits = full ? 0xa0000000u : 0x20000000u;
-    uint traced_bits = full ? 0x80000000u : 0u;
+    // Screen-space hits also carry valid distances. Bit 29 covers skipped and empty cells.
+    const uint skipped = 0x20000000u;
     float distance = 0.0;
     const int2 offsets[24] = {
         int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
@@ -85,7 +84,7 @@ void Repair(DispatchNodeInputRecord<Missing> input, uint3 tid : SV_DispatchThrea
         }
         if (has_owner) {
             uint ow = water_owner_in[sp];
-            if ((ow & mask_bits) != traced_bits) {
+            if ((ow & skipped) != 0u) {
                 continue;
             }
         }

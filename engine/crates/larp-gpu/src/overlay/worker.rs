@@ -12,11 +12,25 @@ pub(super) fn gpu() -> f32 {
     f32::from_bits(GPU.load(Ordering::Relaxed))
 }
 
-/// Physical RAM in use and total, in bytes. Never wait for a sample on present.
-static RAM: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+#[derive(Clone, Copy, Default)]
+pub(super) struct Memory {
+    pub resident: u64,
+    pub ram: Option<(u64, u64)>,
+    pub video: Option<([[u64; 4]; 2], u64)>,
+}
 
-pub(super) fn ram() -> Option<(u64, u64)> {
-    *RAM.try_lock().ok()?
+static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
+
+pub(super) fn memory() -> Memory {
+    MEMORY.try_lock().ok().and_then(|sample| *sample).unwrap_or_default()
+}
+
+fn sample_memory() -> Memory {
+    let video = crate::host::host().and_then(|h| h.video_memory_groups()).map(|groups| {
+        let target = crate::cardmem::figures().map_or(groups[0][0], |f| f.target());
+        (groups, target)
+    });
+    Memory { resident: crate::host::private_resident(), ram: system_ram(), video }
 }
 
 fn system_ram() -> Option<(u64, u64)> {
@@ -118,8 +132,8 @@ fn start() -> Option<mpsc::SyncSender<Job>> {
                     let pixels = raster(&panel, look);
                     *READY.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, pixels, look));
                     if last_ram.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
-                        let sample = system_ram();
-                        *RAM.lock().unwrap_or_else(|e| e.into_inner()) = sample;
+                        let sample = sample_memory();
+                        *MEMORY.lock().unwrap_or_else(|e| e.into_inner()) = Some(sample);
                         last_ram = Some(Instant::now());
                     }
                     if let Some(counter) = load.get_or_insert_with(Load::open) {
@@ -131,7 +145,7 @@ fn start() -> Option<mpsc::SyncSender<Job>> {
                     };
                     job = next;
                 }
-                *RAM.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *MEMORY.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
         })
         .ok()?;

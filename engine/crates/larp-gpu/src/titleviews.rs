@@ -26,6 +26,23 @@ static VIEWS: Mutex<Views> = Mutex::new(Views { views: BTreeMap::new(), by_bytes
 const ALIAS_BLOCK: usize = 64 << 10;
 
 impl Views {
+    fn unique_source(&self, at: usize, len: usize) -> Option<(usize, u64)> {
+        let (&base, &(bytes, section, offset)) = self.views.range(..=at).next_back()?;
+        let end = (at - base).checked_add(len)?;
+        if len == 0 || end > bytes || (base | bytes | offset as usize) % ALIAS_BLOCK != 0 {
+            return None;
+        }
+        let first = (at - base) / ALIAS_BLOCK;
+        let last = (end - 1) / ALIAS_BLOCK;
+        for i in first..=last {
+            let aliases = self.by_bytes.get(&(section, offset.checked_add((i * ALIAS_BLOCK) as u64)?))?;
+            if aliases.len() != 1 || aliases.first() != Some(&(base + i * ALIAS_BLOCK)) {
+                return None;
+            }
+        }
+        Some((section, offset.checked_add((at - base) as u64)?))
+    }
+
     /// Adds (or, with `add` false, removes) the blocks of the view at `at`
     /// to [`Views::by_bytes`]. Views not aligned to blocks are left out.
     fn index(&mut self, at: usize, (len, section, offset): (usize, usize, u64), add: bool) {
@@ -45,6 +62,26 @@ impl Views {
             }
         }
     }
+}
+
+/// A single non-aliased view, while the caller holds a title memory read guard.
+pub(crate) fn unique_source(at: usize, len: usize) -> Option<(usize, u64)> {
+    VIEWS.try_lock().ok()?.unique_source(at, len)
+}
+
+#[test]
+fn direct_upload_requires_one_unaliased_view() {
+    let mut v = Views { views: BTreeMap::new(), by_bytes: BTreeMap::new() };
+    let n = ALIAS_BLOCK;
+    let view = (2 * n, 7, n as u64);
+    v.views.insert(n, view);
+    v.index(n, view, true);
+    assert_eq!(v.unique_source(n + 1, 2 * n - 1), Some((7, n as u64 + 1)));
+    assert_eq!(v.unique_source(n + 1, 2 * n), None);
+    assert_eq!(v.unique_source(n + 1, usize::MAX), None);
+    v.index(5 * n, (n, 7, 2 * n as u64), true);
+    assert_eq!(v.unique_source(n, n), Some((7, n as u64)));
+    assert_eq!(v.unique_source(n, n + 1), None);
 }
 
 /// The other addresses (block starts) whose views show the same section

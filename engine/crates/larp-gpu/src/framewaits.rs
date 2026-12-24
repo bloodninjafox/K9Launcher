@@ -96,15 +96,13 @@ static PRESENT_AT: AtomicU64 = AtomicU64::new(0);
 /// The title's presents counted since the last report ([`report_own`]).
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
-/// Skip the per-call timers and fence lock when their report is filtered out.
+/// Per-call timers and the fence lock are only needed for wait profiling.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         crate::cardzones::times()
-            || std::env::var("LARP_FRAME_WAITS").map_or_else(
-                |_| tracing::enabled!(tracing::Level::INFO),
-                |v| v.trim() != "0" && !v.trim().eq_ignore_ascii_case("off"),
-            )
+            || std::env::var("LARP_FRAME_WAITS")
+                .is_ok_and(|v| v.trim() != "0" && !v.trim().eq_ignore_ascii_case("off"))
     })
 }
 

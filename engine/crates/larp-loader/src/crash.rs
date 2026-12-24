@@ -432,6 +432,17 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
+    // SAFETY: the exception filter provides these pointers on the faulting thread.
+    if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_ACCESS_VIOLATION
+        && let Some(dir) = LOG.get().and_then(|file| file.parent())
+    {
+        let message = match unsafe { crate::fatal_dump::write(dir, info) } {
+            Ok(path) => format!("Local crash dump: {}", path.display()),
+            Err(err) => format!("Local crash dump failed: {err}"),
+        };
+        eprintln!("{message}");
+        append_to_log(&message);
+    }
 }
 
 /// The bytes at `at` as hex, as many as the longest x86 instruction (15),
@@ -552,6 +563,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         context.R14,
         context.R15
     ));
+    if to_file && code == EXCEPTION_ACCESS_VIOLATION {
+        line(fault_context(context));
+    }
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
     }
@@ -582,6 +596,47 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         eprint!("{said}");
         text.push_str(&said);
         append_to_log(&text);
+    }
+}
+
+/// Capture the live instruction even if its page is inaccessible after the fault.
+fn fault_context(context: &CONTEXT) -> String {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId};
+
+    let ip = context.Rip as usize;
+    let mut code = [0u8; 15];
+    let n = code.len().min(0x1000 - (ip & 0xfff));
+    let (mut low, mut high, mut read) = (0, 0, 0);
+    // Windows checks the source range, including when the faulting page is unreadable.
+    let (tid, ok) = unsafe {
+        GetCurrentThreadStackLimits(&mut low, &mut high);
+        (GetCurrentThreadId(), ReadProcessMemory(GetCurrentProcess(), ip as _, code.as_mut_ptr().cast(), n, &mut read))
+    };
+    let live = if ok != 0 && read != 0 {
+        code[..read].iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
+    } else {
+        "unavailable".into()
+    };
+    let slot = (context.Rsp as usize).saturating_sub(size_of::<usize>());
+    format!("  thread {tid}, stack {low:#x}..{high:#x}, rsp-8 {slot:#x} ({}), live instruction at {ip:#x}: {live}", memory_at(slot))
+}
+
+#[cfg(test)]
+mod fault_context_tests {
+    use super::*;
+
+    #[test]
+    fn reports_live_bytes_and_an_unavailable_page() {
+        #[repr(align(16))]
+        struct Sample([u8; 16]);
+        let sample = Sample([0x90; 16]);
+        let mut context = CONTEXT::default();
+        context.Rsp = (&sample as *const Sample) as u64;
+        context.Rip = sample.0.as_ptr() as u64;
+        assert!(fault_context(&context).ends_with(&["90"; 15].join(" ")));
+        context.Rip = 0;
+        assert!(fault_context(&context).ends_with("unavailable"));
     }
 }
 

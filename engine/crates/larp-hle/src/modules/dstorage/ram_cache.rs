@@ -240,14 +240,17 @@ impl Shard {
         self.slots[at as usize].data.clone()
     }
 
-    /// `data` for `key`, evicting from the least recently used end (at
-    /// most [`MOST_EVICTIONS`]) to stay under the cap in `band`.
+    #[cfg(test)]
     fn insert(&mut self, key: Key, data: Bytes, band: Band) -> Insert {
+        self.insert_retiring(key, &mut Some(data), band, &mut Vec::new())
+    }
+
+    fn insert_retiring(&mut self, key: Key, pending: &mut Option<Bytes>, band: Band, retired: &mut Vec<Bytes>) -> Insert {
         let cap = band_cap(self.cap, band);
         if cap == 0 {
             return Insert::Pressure;
         }
-        let len = data.len() as u64;
+        let len = pending.as_ref().map_or(0, |data| data.len() as u64);
         if len == 0 || len > self.most_entry() || len > cap {
             return Insert::TooLarge;
         }
@@ -256,27 +259,32 @@ impl Shard {
             return Insert::AlreadyThere;
         }
         let (mut evicted, mut evicted_bytes) = (0u32, 0u64);
-        let full = |s: &Self| s.free.is_empty() && s.slots.len() >= MOST_SLOTS;
-        for _ in 0..MOST_EVICTIONS {
-            if !(self.used.saturating_add(len) > cap || full(self)) || self.tail == NONE {
-                break;
+        let need = self.used.saturating_add(len).saturating_sub(cap);
+        let need_slot = self.free.is_empty() && self.slots.len() >= MOST_SLOTS;
+        let mut at = self.tail;
+        // A bounded admission that cannot fit must leave its would-be victims intact.
+        while evicted_bytes < need || (need_slot && evicted == 0) {
+            if at == NONE || evicted as usize == MOST_EVICTIONS {
+                if evicted_bytes >= need {
+                    return Insert::Full;
+                }
+                return if band == Band::Watch { Insert::Pressure } else { Insert::TooLarge };
             }
+            let victim = &self.slots[at as usize];
+            evicted_bytes += victim.len;
             evicted += 1;
-            evicted_bytes += self.remove(self.tail).0;
+            at = victim.prev;
         }
-        if self.used.saturating_add(len) > cap {
-            return if band == Band::Watch { Insert::Pressure } else { Insert::TooLarge };
+        for _ in 0..evicted {
+            retired.extend(self.remove(self.tail).1);
         }
-        if full(self) {
-            return Insert::Full;
-        }
-        if matches!(&data, Bytes::Backed(_)) {
+        if matches!(pending.as_ref(), Some(Bytes::Backed(_))) {
             self.backed += len;
         }
         if key.large_plain() {
             self.large_plain += len;
         }
-        let slot = Slot { key, data: Some(data), len, prev: NONE, next: NONE };
+        let slot = Slot { key, data: pending.take(), len, prev: NONE, next: NONE };
         let at = match self.free.pop() {
             Some(at) => {
                 self.slots[at as usize] = slot;
@@ -547,6 +555,16 @@ pub(crate) fn would_take(len: usize) -> bool {
     cache().is_some_and(|c| len != 0 && (len as u64) <= c.most_entry && band(c) != Band::High)
 }
 
+// Watch halves the budget. Don't let one-off reads bypass the stream history
+// just when memory gets tight. Keep small decoded blocks to avoid decoding again.
+fn use_stream_history(key: Key, pressure: Band) -> bool {
+    match pressure {
+        Band::Normal => true,
+        Band::Watch => key.decoding == 0 || key.destination_size >= 16 << 10,
+        Band::High => false,
+    }
+}
+
 /// The key eligible for a fill and any cached bytes. No key means skip the copy into the cache.
 pub(crate) fn lookup(key: Option<Key>) -> (Option<Key>, Option<Bytes>) {
     let (Some(key), Some(c)) = (key, cache()) else { return (None, None) };
@@ -555,9 +573,13 @@ pub(crate) fn lookup(key: Option<Key>) -> (Option<Key>, Option<Bytes>) {
     let pressure = band(c);
     let mut shard = c.shards[key.shard()].lock().unwrap_or_else(|e| e.into_inner());
     let found = shard.get(&key);
-    let defer = found.is_none() && (!shard.admit(key, pressure)
-        || (pressure == Band::Normal
-            && !larp_gpu::admit_stream_record(key.fingerprint(), key.decoding != 0, key.destination_size)));
+    let defer = found.is_none() && {
+        // Record the first miss in both histories so a second read can qualify.
+        let local = shard.admit(key, pressure);
+        let stream = !use_stream_history(key, pressure)
+            || larp_gpu::admit_stream_record(key.fingerprint(), key.decoding != 0, key.destination_size);
+        !local || !stream
+    };
     drop(shard);
     trace_request(key);
     match &found {
@@ -642,14 +664,24 @@ fn put_entry(key: Key, bytes: Bytes) {
         trim_if_low(c);
         return;
     }
-    let done = {
-        let mut shard = c.shards[key.shard()].lock().unwrap_or_else(|e| e.into_inner());
-        match band(c) {
-            Band::High => Insert::Pressure,
-            Band::Watch if shard.used > band_cap(c.shard_cap, Band::Watch) => Insert::Pressure,
-            pressure => shard.insert(key, bytes, pressure),
-        }
-    };
+    thread_local! {
+        static RETIRED: std::cell::Cell<Vec<Bytes>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    let mut pending = Some(bytes);
+    let done = RETIRED.with(|scratch| {
+        let mut retired = scratch.take();
+        let result = {
+            let mut shard = c.shards[key.shard()].lock().unwrap_or_else(|e| e.into_inner());
+            match band(c) {
+                Band::High => Insert::Pressure,
+                Band::Watch if shard.used > band_cap(c.shard_cap, Band::Watch) => Insert::Pressure,
+                pressure => shard.insert_retiring(key, &mut pending, pressure, &mut retired),
+            }
+        };
+        retired.clear();
+        scratch.set(retired);
+        result
+    });
     match done {
         Insert::Inserted { evicted, .. } => {
             c.stored.fetch_add(1, Relaxed);
@@ -861,6 +893,16 @@ mod tests {
     }
 
     #[test]
+    fn watch_preserves_history_for_plain_and_large_decoded_reads() {
+        let small = Key { destination_size: (16 << 10) - 1, ..key(7) };
+        assert!(use_stream_history(small, Band::Normal));
+        assert!(!use_stream_history(small, Band::Watch));
+        assert!(use_stream_history(Key { decoding: 0, ..small }, Band::Watch));
+        assert!(use_stream_history(Key { destination_size: 16 << 10, ..small }, Band::Watch));
+        assert!(!use_stream_history(key(7), Band::High));
+    }
+
+    #[test]
     fn only_large_cold_reads_wait_for_reuse_in_a_pressured_shard() {
         let mut s = Shard::new(128 * MIB);
         let large = Key { destination_size: 256 << 10, ..key(7) };
@@ -918,6 +960,45 @@ mod tests {
         shard.check();
         // An entry above half the shard is too large.
         assert_eq!(shard.insert(k1, Bytes::Owned(Arc::from(vec![1u8; 513])), Band::Normal), Insert::TooLarge);
+    }
+
+    #[test]
+    fn admission_keeps_the_lru_intact_when_the_candidate_needs_too_many_victims() {
+        for (band, rejection) in [(Band::Normal, Insert::TooLarge), (Band::Watch, Insert::Pressure)] {
+            let mut shard = Shard::new(512);
+            let count = band_cap(512, band);
+            for id in 0..count {
+                assert!(matches!(shard.insert(key(id), Bytes::Owned(Arc::from([0])), band), Insert::Inserted { evicted: 0, .. }));
+            }
+            let mut candidate = Some(Bytes::Owned(Arc::from(vec![1; MOST_EVICTIONS + 1])));
+            let mut retired = Vec::new();
+            assert_eq!(shard.insert_retiring(key(count), &mut candidate, band, &mut retired), rejection);
+            assert!(candidate.is_some() && retired.is_empty());
+            assert_eq!(shard.used, count);
+            let mut at = shard.tail;
+            for id in 0..count {
+                let slot = &shard.slots[at as usize];
+                assert_eq!(slot.key, key(id));
+                at = slot.prev;
+            }
+            assert_eq!(at, NONE);
+            shard.check();
+
+            let Some(Bytes::Owned(oldest)) = &shard.slots[shard.tail as usize].data else { panic!("missing oldest payload") };
+            let oldest = Arc::downgrade(oldest);
+            let mut candidate = Some(Bytes::Owned(Arc::from(vec![1; MOST_EVICTIONS])));
+            assert_eq!(
+                shard.insert_retiring(key(count), &mut candidate, band, &mut retired),
+                Insert::Inserted { evicted: MOST_EVICTIONS as u32, evicted_bytes: MOST_EVICTIONS as u64 },
+            );
+            assert!(candidate.is_none());
+            assert_eq!(retired.len(), MOST_EVICTIONS);
+            assert_eq!(oldest.strong_count(), 1);
+            retired.clear();
+            assert_eq!(oldest.strong_count(), 0);
+            assert_eq!(shard.slots[shard.tail as usize].key, key(MOST_EVICTIONS as u64));
+            shard.check();
+        }
     }
 
     #[test]

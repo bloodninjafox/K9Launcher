@@ -66,6 +66,12 @@ groupshared float3 tile_n[32][32];
 groupshared float w2_tile[24][24];
 groupshared float w1m_tile[16][16];
 groupshared uint tile_has_traced;
+#ifdef SPARSE_RAYS
+// At most one entry per inner texel. Only the order of independent workers changes.
+groupshared uint tap_count;
+groupshared uint tap_indices[24 * 24];
+groupshared uint traced_rows[24];
+#endif
 
 uint hash_u32(uint x) {
     x ^= x >> 16;
@@ -85,9 +91,14 @@ float3 decode_normal(uint p) {
     return normalize(float3(o.x, o.y, z));
 }
 
+// FXC may fold isnan away under its default floating-point rules.
+bool has_nan(float3 c) {
+    return any((asuint(c) & 0x7fffffffu) > 0x7f800000u);
+}
+
 // R9G9B9E5.
 uint packed(float3 colour) {
-    colour = clamp(colour, 0.0, 65408.0);
+    colour = has_nan(colour) ? 0.0 : clamp(colour, 0.0, 65408.0);
     float top = max(colour.r, max(colour.g, colour.b));
     int exponent = max(-16, int(floor(log2(max(top, 1e-30))))) + 16;
     float unit = exp2(float(exponent) - 24.0);
@@ -97,6 +108,12 @@ uint packed(float3 colour) {
     }
     uint3 mantissa = uint3(floor(colour / unit + 0.5));
     return mantissa.r | (mantissa.g << 9) | (mantissa.b << 18) | (uint(exponent) << 27);
+}
+
+bool traced(uint word) {
+    // Cleared direct owners are not traced, even if the budget bit is clear.
+    return (flags & 16u) != 0u ? (word & 0xa0000000u) == 0x80000000u
+                               : (word & 0x20000000u) == 0u;
 }
 
 [RootSignature(RS)]
@@ -112,17 +129,26 @@ void weight_norm(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dt
 
     // Check only the output tile before fetching its 32x32 neighbourhood.
     uint tid = gtid.y * 16u + gtid.x;
+#ifdef SPARSE_RAYS
+    if (tid < 24u)
+        traced_rows[tid] = 0u;
+    if (tid == 0u)
+        tap_count = 0u;
+#endif
     if (tid == 0u)
         tile_has_traced = 0u;
     uint own_word = 0xffffffffu;
     if (dtid.x < width && dtid.y < height)
         own_word = rays[half_rays ? (dtid.xy >> 1) : dtid.xy];
     GroupMemoryBarrierWithGroupSync();
-    if ((own_word & 0x20000000u) == 0u)
+    if (traced(own_word))
         InterlockedOr(tile_has_traced, 1u);
     GroupMemoryBarrierWithGroupSync();
+    // The direct resolve writes raw RGB even for a no-ray owner. Never
+    // leave that value behind. Legacy grids still use the title's fill.
+    bool direct = (flags & 16u) != 0u;
     if (tile_has_traced == 0u) {
-        if (own_word != 0xffffffffu)
+        if (dtid.x < width && dtid.y < height && (direct || own_word != 0xffffffffu))
             lit[dtid.xy] = 0u;
         return;
     }
@@ -162,9 +188,10 @@ void weight_norm(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dt
             float3 unit_normal = 0.0;
             if (inside) {
                 uint word = (ox == 0u && oy == 0u) ? own_word : rays[half_rays ? (uint2(coord) >> 1) : uint2(coord)];
-                if (word != 0xffffffffu && (word & 0x20000000u) == 0u) {
+                if (traced(word)) {
                     float3 c = samples[uint2(coord)].rgb;
-                    c = isfinite(c) ? max(c, 0.0) : 0.0;
+                    // FP16 sky overflow is bright. Reject partial NaN samples before the sparse boost.
+                    c = has_nan(c) ? 0.0 : clamp(c, 0.0, 65504.0);
                     if (ox == 0u && oy == 0u) {
                         own_rgb = c;
                     }
@@ -174,6 +201,14 @@ void weight_norm(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dt
                     unit_normal = decode_normal(b.r | (b.g << 8) | (b.b << 16));
                 }
             }
+#ifdef SPARSE_RAYS
+            if (lx >= 4u && lx < 28u && ly >= 4u && ly < 28u && !(yr.y < 0.0)) {
+                uint slot;
+                InterlockedAdd(tap_count, 1u, slot);
+                tap_indices[slot] = ly * 32u + lx;
+                InterlockedOr(traced_rows[ly - 4u], 1u << (lx - 4u));
+            }
+#endif
             tile_yr[ly][lx] = yr;
             tile_n[ly][lx] = unit_normal;
         }
@@ -181,6 +216,15 @@ void weight_norm(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dt
     GroupMemoryBarrierWithGroupSync();
 
     // Step 2: compute w2(A) for the 24x24 inner region and mean_G(w1) for the 16x16 output tile.
+#ifdef SPARSE_RAYS
+    for (uint idx = tid; idx < tap_count; idx += 256u) {
+        uint coord = tap_indices[idx];
+        uint lx = coord & 31u;
+        uint ly = coord >> 5u;
+        uint wx = lx - 4u;
+        uint wy = ly - 4u;
+        float2 yr0 = tile_yr[ly][lx];
+#else
     for (uint idx = tid; idx < 576u; idx += 256u) {
         uint wy = idx / 24u;
         uint wx = idx - wy * 24u;
@@ -191,6 +235,7 @@ void weight_norm(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dt
             w2_tile[wy][wx] = -1.0;
             continue;
         }
+#endif
         float y0 = yr0.x;
         float r0 = yr0.y;
         float3 n0 = tile_n[ly][lx];
@@ -211,10 +256,8 @@ void weight_norm(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dt
             next_tap = next_tap >= 81u ? next_tap - 81u : next_tap;
             if (k == 40u)
                 continue;
-            int dy = int(k / 9u) - 4;
-            int dx = int(k % 9u) - 4;
-            uint nx = uint(int(lx) + dx);
-            uint ny = uint(int(ly) + dy);
+            uint nx = wx + k % 9u;
+            uint ny = wy + k / 9u;
             float2 yrn = tile_yr[ny][nx];
             if (yrn.y < 0.0 || abs(yrn.y - r0) > max_rough_diff)
                 continue;
@@ -244,7 +287,7 @@ void weight_norm(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dt
     uint wy = gtid.y + 4u;
     float2 yr0 = tile_yr[ly][lx];
     if (yr0.y < 0.0) {
-        if (own_word != 0xffffffffu && (own_word & 0x20000000u) != 0u) {
+        if (direct || own_word != 0xffffffffu) {
             lit[dtid.xy] = 0u;
         }
         return;
@@ -257,9 +300,7 @@ void weight_norm(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dt
         ? exp2(float(4u - tag))
         : ((flags & 8u) != 0u ? (4.0 / float(tag + 1u)) : inv_rate);
     if (!valid_params) {
-        if (rate_scale != 1.0) {
-            lit[dtid.xy] = packed(own_rgb * rate_scale);
-        }
+        lit[dtid.xy] = packed(own_rgb * rate_scale);
         return;
     }
 
@@ -269,28 +310,49 @@ void weight_norm(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dt
     int wr = int(min(win_radius, 4u));
     float sum_w2 = 0.0;
     float cnt_w2 = 0.0;
+    float peer_max = 0.0;
+#ifdef SPARSE_RAYS
+    [loop]
+#endif
     for (int dy = -wr; dy <= wr; ++dy) {
+#ifdef SPARSE_RAYS
+        // Visit only initialized weights, still left-to-right for identical sums.
+        uint mask = (traced_rows[uint(int(wy) + dy)] >> (wx - uint(wr))) & ((1u << (2 * wr + 1)) - 1u);
+        while (mask != 0u) {
+            int dx = int(firstbitlow(mask)) - wr;
+            mask &= mask - 1u;
+#else
         for (int dx = -wr; dx <= wr; ++dx) {
+#endif
             float w2n = w2_tile[uint(int(wy) + dy)][uint(int(wx) + dx)];
             uint nx = uint(int(lx) + dx);
             uint ny = uint(int(ly) + dy);
             bool ok = w2n > 0.0 && abs(tile_yr[ny][nx].y - r0) <= max_rough_diff && dot(tile_n[ny][nx], n0) >= 0.9;
             sum_w2 += ok ? w2n : 0.0;
             cnt_w2 += ok ? 1.0 : 0.0;
+            if (ok && (dx != 0 || dy != 0))
+                peer_max = max(peer_max, tile_yr[ny][nx].x);
         }
     }
     float w1_0 = 1.0 / (1.0 + s1 * y0);
     float w1_m = w1m_tile[gtid.y][gtid.x];
     float w2_0 = w2_tile[wy][wx];
     float w2_m = cnt_w2 > 0.0 ? (sum_w2 / cnt_w2) : w2_0;
+    // Do not give an isolated, single-channel flash the full 4-16x sparse
+    // boost. Compare only traced samples with matching normals and gloss.
+    float peak = max(own_rgb.r, max(own_rgb.g, own_rgb.b));
+    bool saturated = peak > 0.75 * (own_rgb.r + own_rgb.g + own_rgb.b);
+    if (direct && rate_scale >= 4.0 && saturated && cnt_w2 >= 3.0 && y0 > 4.0 * peer_max)
+        rate_scale = max(1.0, rate_scale * (4.0 * peer_max / y0));
     float factor = (w1_0 / w1_m) * (w2_0 / w2_m) * out_mul * rate_scale;
-    lit[dtid.xy] = packed(own_rgb * factor);
+    lit[dtid.xy] = packed(own_rgb * (isfinite(factor) && factor >= 0.0 ? factor : rate_scale));
 }
 "#;
 
 struct Pass {
     root: ID3D12RootSignature,
     stage: ID3D12PipelineState,
+    sparse: Option<ID3D12PipelineState>,
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -318,11 +380,12 @@ fn pass() -> Option<&'static Pass> {
         // SAFETY: the bytecode carries its root signature and outlives both calls; plain creations and queries.
         unsafe {
             let root = host.device.CreateRootSignature::<ID3D12RootSignature>(0, &code).ok()?;
-            let stage = host.device.CreateComputePipelineState::<ID3D12PipelineState>(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
-                ..Default::default()
-            }).ok()?;
+            let stage = crate::pipeline::host::embedded_compute(&host.device, &root, &code, "energy").ok()?;
+            let sparse = super::compile_cs(&format!("#define SPARSE_RAYS\n{SOURCE}"), "weight_norm")
+                .and_then(|code| crate::pipeline::host::embedded_compute(&host.device, &root, &code, "energy_sparse")
+                    .map_err(|error| error.to_string()))
+                .inspect_err(|error| tracing::warn!(%error, "Sparse reflection filter unavailable, using full grid"))
+                .ok();
             let views: ID3D12DescriptorHeap = host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
                 NumDescriptors: RUN * RUNS,
@@ -332,6 +395,7 @@ fn pass() -> Option<&'static Pass> {
             Some(Pass {
                 root,
                 stage,
+                sparse,
                 cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
                 step: host.device.GetDescriptorHandleIncrementSize(kind),
@@ -431,10 +495,13 @@ pub(crate) fn apply(
     let opaque_code = super::reflection_keep_mask() & 7;
     let adapt_sub = matches!(opaque_code, 5 | 6);
     let adapt_hi = opaque_code == 7;
+    let direct = words_desc.Width == to_desc.Width && words_desc.Height == to_desc.Height
+        && super::hit::direct_owners(rays, [to_desc.Width as u32, to_desc.Height]);
     let flags = u32::from(c.scales_gpu.is_some())
         | (u32::from(c.frame_gpu.is_some()) << 1)
         | (u32::from(adapt_sub) << 2)
-        | (u32::from(adapt_hi) << 3);
+        | (u32::from(adapt_hi) << 3)
+        | (u32::from(direct) << 4);
     let inv_rate = super::reflection_opaque_inv_rate();
     let root_constants: [u32; 9] = [
         flags,
@@ -447,6 +514,7 @@ pub(crate) fn apply(
         0.1f32.to_bits(),
         inv_rate.to_bits(),
     ];
+    let sparse = adapt_sub && pass.sparse.is_some();
     let l = &list.list;
     // SAFETY: an open list; slots of our heap; live resources in the states set above.
     unsafe {
@@ -460,7 +528,7 @@ pub(crate) fn apply(
         l.ResourceBarrier(&[super::uav_barrier(to)]);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
-        l.SetPipelineState(&pass.stage);
+        l.SetPipelineState(if adapt_sub { pass.sparse.as_ref().unwrap_or(&pass.stage) } else { &pass.stage });
         l.SetComputeRoot32BitConstants(0, root_constants.len() as u32, root_constants.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(first * pass.step) });
         l.Dispatch((to_desc.Width as u32).div_ceil(16), to_desc.Height.div_ceil(16), 1);
@@ -477,7 +545,9 @@ pub(crate) fn apply(
             size = ?(to_desc.Width, to_desc.Height),
             gpu_scales = c.scales_gpu.is_some(),
             gpu_frame = c.frame_gpu.is_some(),
+            direct,
             win_radius,
+            sparse,
             "Ray Reconstruction: two-stage reflection weight normalisation active"
         );
     }
@@ -508,5 +578,9 @@ mod tests {
         let bytecode = super::super::compile_cs(SOURCE, "weight_norm")
             .expect("weight_norm HLSL must compile");
         assert!(!bytecode.is_empty());
+        let sparse = super::super::compile_cs(&format!("#define SPARSE_RAYS\n{SOURCE}"), "weight_norm")
+            .expect("sparse weight_norm HLSL must compile");
+        assert!(!sparse.is_empty());
+        assert_ne!(bytecode, sparse);
     }
 }

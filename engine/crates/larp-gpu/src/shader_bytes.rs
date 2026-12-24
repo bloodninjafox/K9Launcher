@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ops::{Deref, DerefMut};
+use std::sync::{OnceLock, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY};
@@ -34,8 +35,48 @@ pub(crate) fn stats() -> [u64; 4] {
 }
 
 pub(crate) struct PackedDxil {
-    bytes: Box<[u8]>,
+    bytes: RwLock<Option<Box<[u8]>>>,
     original_len: usize,
+    digest: blake3::Hash,
+    quad: bool,
+    restored: OnceLock<Vec<u8>>,
+}
+
+impl PackedDxil {
+    fn new(bytes: Box<[u8]>, raw: &[u8], quad: bool) -> Self {
+        Self {
+            bytes: RwLock::new(Some(bytes)),
+            original_len: raw.len(),
+            digest: blake3::hash(raw),
+            quad,
+            restored: OnceLock::new(),
+        }
+    }
+
+    /// Leave a shader alone if a worker is opening its packed bytes.
+    pub(crate) fn release(&self) -> Option<usize> {
+        self.bytes.try_write().ok()?.take().map(|b| b.len())
+    }
+
+    fn reload(&self, load: impl Fn(bool) -> Option<Vec<u8>>) -> Result<Bytecode<'_>> {
+        // Serialize only concurrent first uses of this particular shader.
+        // Failed attempts leave the cell empty so a later pipeline can retry.
+        let _guard = self.bytes.write().unwrap_or_else(|e| e.into_inner());
+        if self.restored.get().is_none() {
+            let valid = |b: &Vec<u8>| b.len() == self.original_len && blake3::hash(b) == self.digest;
+            let bytes = load(false).filter(valid).or_else(|| load(true).filter(valid))
+                .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+            let _ = self.restored.set(bytes);
+            static RELOADED: AtomicU64 = AtomicU64::new(0);
+            static RELOADED_BYTES: AtomicU64 = AtomicU64::new(0);
+            let reloaded_bytes = RELOADED_BYTES.fetch_add(self.original_len as u64, Relaxed) + self.original_len as u64;
+            let reloaded = RELOADED.fetch_add(1, Relaxed) + 1;
+            if reloaded.is_power_of_two() {
+                tracing::info!(target: "larp_gpu::hostmem", reloaded, reloaded_bytes, "restored cold graphics shader bytecode");
+            }
+        }
+        Ok(Bytecode(Contents::Borrowed(self.restored.get().unwrap())))
+    }
 }
 
 pub(crate) struct Bytecode<'a>(Contents<'a>);
@@ -145,7 +186,7 @@ impl Codec {
         ok != 0 && written == output.len()
     }
 
-    fn pack(&self, raw: &[u8]) -> Option<PackedDxil> {
+    fn pack(&self, raw: &[u8], quad: bool) -> Option<PackedDxil> {
         // A larger result would be discarded anyway. Avoid a separate size probe.
         let mut encoded = Scratch::new(raw.len().checked_sub(MIN_SAVINGS)?)?;
         let mut written = 0;
@@ -164,7 +205,7 @@ impl Codec {
         if !self.decode(&bytes, &mut round_trip) || &*round_trip != raw {
             return None;
         }
-        Some(PackedDxil { bytes: bytes.into_boxed_slice(), original_len: raw.len() })
+        Some(PackedDxil::new(bytes.into_boxed_slice(), raw, quad))
     }
 }
 
@@ -191,23 +232,68 @@ fn with_codec<T>(f: impl FnOnce(&Codec) -> Option<T>) -> Option<T> {
     })
 }
 
-pub(crate) fn pack(raw: &mut Vec<u8>) -> Option<PackedDxil> {
+pub(crate) fn pack(raw: &mut Vec<u8>, quad: bool) -> Option<PackedDxil> {
     if !ENABLED.load(Relaxed) || !(MIN_BYTES..=MAX_BYTES).contains(&raw.len()) {
         return None;
     }
-    let packed = with_codec(|codec| codec.pack(raw))?;
+    let packed = with_codec(|codec| codec.pack(raw, quad))?;
     PACKED_COUNT.fetch_add(1, Relaxed);
-    SAVED_BYTES.fetch_add((raw.len() - packed.bytes.len()) as u64, Relaxed);
+    let encoded_len = packed.bytes.read().ok()?.as_ref()?.len();
+    SAVED_BYTES.fetch_add((raw.len() - encoded_len) as u64, Relaxed);
     *raw = Vec::new();
     Some(packed)
 }
 
-pub(crate) fn open<'a>(raw: &'a [u8], packed: Option<&PackedDxil>) -> Result<Bytecode<'a>> {
+pub(crate) fn open<'a>(raw: &'a [u8], packed: Option<&'a PackedDxil>, container: &[u8]) -> Result<Bytecode<'a>> {
     let Some(packed) = packed else { return Ok(Bytecode(Contents::Borrowed(raw))) };
+    if let Some(bytes) = packed.restored.get() {
+        return Ok(Bytecode(Contents::Borrowed(bytes)));
+    }
+    let guard = packed.bytes.read().unwrap_or_else(|e| e.into_inner());
+    let Some(bytes) = guard.as_ref() else {
+        drop(guard);
+        return packed.reload(|direct| {
+            let shader = match (direct, packed.quad) {
+                (false, false) => crate::shader_cache::host_shader(container).ok()?,
+                (false, true) => crate::shader_cache::host_shader_quad_masked(container).ok()?,
+                (true, false) => larp_shader::emit::translate(container).ok()?,
+                (true, true) => larp_shader::emit::translate_quad_masked(container).ok()?,
+            };
+            Some(shader.dxil)
+        });
+    };
     let mut scratch = Scratch::new(packed.original_len).ok_or_else(|| Error::from_hresult(E_OUTOFMEMORY))?;
-    if with_codec(|codec| codec.decode(&packed.bytes, &mut scratch).then_some(())).is_none() {
+    if with_codec(|codec| codec.decode(bytes, &mut scratch).then_some(())).is_none() {
         return Err(Error::from_hresult(E_FAIL));
     }
     RESTORES.fetch_add(1, Relaxed);
     Ok(Bytecode(Contents::Restored(scratch)))
+}
+
+#[test]
+fn cold_graphics_bytes_skip_active_readers_and_reload_once() {
+    let raw = b"graphics DXIL";
+    let packed = PackedDxil::new(Box::new([1, 2, 3]), raw, true);
+    let reader = packed.bytes.read().unwrap();
+    assert_eq!(packed.release(), None);
+    drop(reader);
+    assert_eq!(packed.release(), Some(3));
+    assert_eq!(packed.release(), None);
+    assert!(packed.reload(|_| Some(vec![0; raw.len()])).is_err());
+    let code = packed.reload(|direct| Some(if direct { raw.to_vec() } else { vec![0; raw.len()] })).unwrap();
+    assert_eq!(&*code, raw);
+    assert_eq!(&*open(&[], Some(&packed), &[]).unwrap(), raw);
+    assert_eq!(&*packed.reload(|_| panic!("unexpected second reload")).unwrap(), raw);
+}
+
+#[test]
+fn cold_graphics_cache_hit_skips_translation() {
+    let raw = b"original DXIL";
+    let packed = PackedDxil::new(Box::new([1]), raw, false);
+    assert_eq!(packed.release(), Some(1));
+    let code = packed.reload(|direct| {
+        assert!(!direct);
+        Some(raw.to_vec())
+    }).unwrap();
+    assert_eq!(&*code, raw);
 }

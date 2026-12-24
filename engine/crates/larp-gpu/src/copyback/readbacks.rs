@@ -459,19 +459,79 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Span> 
     out
 }
 
-/// Records `copies` on `list`, behind what the submission's shaders wrote.
+/// Orders the final readback copies after shader writes and buffer copies.
 pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Span]) {
     if copies.is_empty() {
         return;
+    }
+    // A UAV barrier alone cannot order a copy-source read. The host requires
+    // enhanced barriers, so use the same global sync as other host lists.
+    if let Err(e) = crate::barriers::sync_on(list) {
+        crate::host::fail(format_args!("could not order the readback copies ({e})"));
     }
     // SAFETY: an open list; the card buffers and read-back buffers are live
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
     unsafe {
-        crate::host::wait_for_uavs(list, copies.iter().map(|c| c.shadow.as_ref()));
         for c in copies {
             list.CopyBufferRegion(&c.buffer, c.from as u64, &c.shadow.buffer, c.from as u64, (c.to - c.from) as u64);
         }
+    }
+}
+
+#[test]
+#[ignore = "requires a D3D12 adapter and an isolated readback registry"]
+fn copy_write_reaches_cpu_through_readback_barrier() {
+    use crate::hostmem::Pool;
+    const SIZE: usize = 65536;
+    const FROM: usize = 256;
+    const TO: usize = SIZE - 512;
+    const GUARD: u8 = 0xc7;
+
+    let host = crate::host::host().expect("D3D12 device");
+    let (upload, data) = host.upload_buffer(Pool::Upload, SIZE as u64).unwrap();
+    let card = host.owned_title_buffer(SIZE as u64, None).unwrap();
+    let mut cpu = vec![GUARD; SIZE];
+    let start = cpu.as_mut_ptr() as usize;
+    let shadow = Arc::new(Shadow::pieces(card, start as u64, SIZE as u64));
+    struct Registration(usize);
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            released(self.0);
+        }
+    }
+    created(start, SIZE, true);
+    let _registration = Registration(start);
+    let rb = at(start).unwrap();
+
+    // The same card buffer gets two different patterns. A stale read on
+    // the second submission must fail even if the first one succeeded.
+    for number in 1..=2u64 {
+        let pattern: Vec<u8> = (0..SIZE).map(|i| ((i ^ (i >> 8)) as u8) ^ (number as u8 * 73)).collect();
+        let list = host.new_list().unwrap();
+        let spans = vec![Span {
+            rb: rb.clone(),
+            shadow: shadow.clone(),
+            buffer: rb.buffer(host, number).unwrap(),
+            from: FROM,
+            to: TO,
+            #[cfg(feature = "diagnostics")]
+            verify: None,
+        }];
+        // SAFETY: both buffers span SIZE bytes. The upload stays mapped and
+        // is reused only after execute waits for the previous submission.
+        unsafe {
+            std::ptr::copy_nonoverlapping(pattern.as_ptr(), data, SIZE);
+            list.list.CopyBufferRegion(&shadow.buffer, 0, &upload, 0, SIZE as u64);
+        }
+        // No fence or list boundary between the GPU write and the read.
+        record(&list.list, &spans);
+        list.close();
+        recorded(&list, spans, number);
+        host.execute(&[&list]);
+        assert_eq!(rb.landed_sent.load(Relaxed), number + 1);
+        assert!(cpu[..FROM].iter().chain(&cpu[TO..]).all(|&x| x == GUARD));
+        assert_eq!(cpu[FROM..TO].iter().zip(&pattern[FROM..TO]).position(|(a, b)| a != b), None, "pass {number}");
     }
 }
 

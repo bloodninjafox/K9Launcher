@@ -235,7 +235,7 @@ impl Figures {
         Self { system, budget, used, shared_budget, shared_used, discrete }
     }
 
-    fn spill_pressure(&self, used: u64) -> bool {
+    pub(crate) fn spill_pressure(&self, used: u64) -> bool {
         self.discrete && self.budget != 0 && self.shared_budget != 0
             && self.shared_used >= self.shared_budget - self.shared_budget / 20
             && used >= self.budget - self.budget / 4
@@ -330,6 +330,16 @@ fn look() -> std::sync::MutexGuard<'static, Look> {
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
     look().figures
+}
+
+// Never block submission on a budget query just to extend a burst.
+pub(crate) fn room_for_lists() -> bool {
+    let Ok(l) = LOOK.try_lock() else { return false };
+    l.at.is_some_and(|t| t.elapsed() < HELD) && l.figures.is_some_and(list_headroom)
+}
+
+fn list_headroom(f: Figures) -> bool {
+    !f.spill_pressure(f.used) && f.target().saturating_sub(f.used) >= f.reserve()
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
@@ -473,7 +483,10 @@ pub(crate) const OWN_HEAP: usize = 5;
 pub(crate) const PLACED: usize = 6;
 pub(crate) const PLACED_SMALL: usize = 7;
 pub(crate) const PLACED_SMALL_SAVED: usize = 8;
-const COUNTS: usize = 9;
+pub(crate) const KEPT_HIT: usize = 9;
+pub(crate) const KEPT_MISS: usize = 10;
+pub(crate) const KEPT_RECOVERED: usize = 11;
+const COUNTS: usize = 12;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -514,7 +527,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         "; the card's budget: target {} of a budget of {}{}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB; shared memory {} of {} MB",
+         placed {} on 4 KiB, {} MB less than at 64 KiB; shared memory {} of {} MB; mip cache {} idle hits ({} recovered after eviction), {} lookup misses",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },
@@ -532,12 +545,25 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         mb(c[PLACED_SMALL_SAVED]),
         mb(f.shared_used),
         mb(f.shared_budget),
+        c[KEPT_HIT],
+        c[KEPT_RECOVERED],
+        c[KEPT_MISS],
     )
 }
 
 #[cfg(test)]
 mod placement_budget_tests {
     use super::*;
+
+    #[test]
+    fn list_bursts_keep_the_texture_reserve_and_respect_shared_pressure() {
+        let gib = 1u64 << 30;
+        let f = Figures::new([16 * gib, 12 * gib, 8 * gib, gib], 0, true);
+        assert!(list_headroom(f));
+        assert!(!list_headroom(Figures { used: f.target() - f.reserve() + 1, ..f }));
+        assert!(!list_headroom(Figures { shared_used: 8 * gib, ..f }));
+        assert!(!list_headroom(Figures { budget: 0, ..f }));
+    }
 
     #[test]
     fn shared_pressure_counts_prior_reservations_without_capping_local_headroom() {

@@ -370,6 +370,9 @@ struct Lanes {
     /// Bytes of staging held by running requests, and the limit.
     staged: u64,
     staging: u64,
+    staged_peak: u64,
+    oversized_starts: u64,
+    staging_since: std::time::Instant,
     /// A start waited for staging space since the last finish.
     starved: bool,
     /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
@@ -480,6 +483,9 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_seq: 0,
                     staged: 0,
                     staging: STAGING,
+                    staged_peak: 0,
+                    oversized_starts: 0,
+                    staging_since: std::time::Instant::now(),
                     starved: false,
                     blocked: None,
                     clock: [0; 3],
@@ -663,6 +669,8 @@ impl Lanes {
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
+        self.staged_peak = self.staged_peak.max(self.staged);
+        self.oversized_starts += u64::from(staging > self.staging);
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
@@ -773,16 +781,15 @@ impl Lane {
     }
 }
 
-/// Staging bytes a request holds while it runs: what it buffers between
-/// the file and the destination. Raw reads go straight to their
-/// destination, memory sources need none (as on the console).
+/// Reserve peak temporary read/decode storage before the worker knows if the cache will hit.
 fn staging_bytes(request: &Request) -> u64 {
-    let buffered = request.options & (ZLIB | BCPACK) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
-        u64::from(request.source_size)
+    let file_bytes = if request.options & MEMORY_SOURCE == 0 { u64::from(request.source_size) } else { 0 };
+    let intermediate = if request.options & ZLIB != 0 && request.options & BCPACK != 0 {
+        u64::from(request.intermediate_size)
     } else {
         0
-    }
+    };
+    file_bytes + intermediate
 }
 
 /// Notifies `larp_gpu::mips` that an unrun read's transient mip buffer failed
@@ -852,7 +859,7 @@ struct Request {
     source: *const c_void,
     offset: u64,
     source_size: u32,
-    /// Compressed size between two decompression stages; unused here.
+    /// Size of the temporary buffer between zlib and BCPack.
     intermediate_size: u32,
     /// Matched by cancellation; the title leaves it 0.
     tag: u64,
@@ -1033,6 +1040,22 @@ extern "system" fn submit(this: QueueRef) {
     tracing::trace!(commands = pending, "dstorage: submit");
     lanes.submit(id);
     scheduler.work.notify_all();
+    // Sample on Submit, not per read. Reservations can span two reporting intervals.
+    let now = std::time::Instant::now();
+    let interval_ms = now.duration_since(lanes.staging_since).as_millis() as u64;
+    if interval_ms >= 30_000 {
+        lanes.staging_since = now;
+        let reserved_bytes = lanes.staged;
+        let peak_bytes = std::mem::replace(&mut lanes.staged_peak, reserved_bytes);
+        let single_oversized_starts = std::mem::take(&mut lanes.oversized_starts);
+        let limit_bytes = lanes.staging;
+        drop(lanes);
+        tracing::info!(
+            target: "larp_gpu::performance",
+            interval_ms, reserved_bytes, peak_bytes, limit_bytes, single_oversized_starts,
+            "dstorage staging reservations"
+        );
+    }
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1510,6 +1533,42 @@ mod queue_tests {
         assert_eq!(dstorage_workers_for(Some(16), 0), 1);
     }
 
+    #[test]
+    fn cutscene_plain_file_scratch_obeys_staging_budget() {
+        let mut lanes = test_lanes(STAGING);
+        for id in 1..=12 {
+            let mut lane = Lane::new(0, 8);
+            lane.unsubmitted.push(Command::Read(test_req(8 << 20, 0), None));
+            lanes.lanes.insert(id, lane);
+            lanes.submit(id);
+        }
+        let jobs: Vec<_> = std::iter::from_fn(|| lanes.start()).collect();
+        assert_eq!(jobs.len(), 4, "in-flight raw reads with a 32 MiB budget");
+        assert_eq!(lanes.staged, STAGING);
+        assert_eq!(lanes.staged_peak, STAGING);
+        assert_eq!(lanes.oversized_starts, 0);
+        for job in jobs { lanes.finish(&job, Ok(())); }
+        assert_eq!(lanes.staged, 0);
+        assert!(lanes.start().is_some());
+    }
+
+    #[test]
+    fn cutscene_dual_codec_peak_includes_intermediate() {
+        let mut req = test_req(6 << 20, ZLIB | (3 << 1));
+        req.intermediate_size = 20 << 20;
+        assert_eq!(staging_bytes(&req), 26 << 20);
+        req.options |= MEMORY_SOURCE;
+        assert_eq!(staging_bytes(&req), 20 << 20);
+        req.options = MEMORY_SOURCE;
+        assert_eq!(staging_bytes(&req), 0);
+        req.options = ZLIB;
+        assert_eq!(staging_bytes(&req), 6 << 20);
+        req.source_size = u32::MAX;
+        req.intermediate_size = u32::MAX;
+        req.options = ZLIB | (1 << 1);
+        assert_eq!(staging_bytes(&req), 2 * u64::from(u32::MAX));
+    }
+
     fn test_lanes(staging: u64) -> Lanes {
         Lanes {
             lanes: HashMap::new(),
@@ -1518,6 +1577,9 @@ mod queue_tests {
             next_seq: 0,
             staged: 0,
             staging,
+            staged_peak: 0,
+            oversized_starts: 0,
+            staging_since: std::time::Instant::now(),
             starved: false,
             blocked: None,
             clock: [0; 3],
@@ -1541,8 +1603,7 @@ mod queue_tests {
         }
     }
 
-    /// A zlib read from a file: here only compressed file reads hold staging
-    /// (`staging_bytes`; upstream counts plain file reads as well).
+    /// Queue a compressed file read for a scheduler test.
     fn push_read(lanes: &mut Lanes, id: u64, source_size: u32) {
         lanes
             .lanes
@@ -1564,7 +1625,9 @@ mod queue_tests {
         let mut large = lanes.start().expect("first large request allowed");
         assert_eq!(large.lane, 1);
         assert_eq!(lanes.staged, 20 << 20);
+        assert_eq!(lanes.oversized_starts, 1);
         lanes.release_staging(&mut large);
+        assert_eq!(lanes.staged_peak, 20 << 20);
         assert_eq!(lanes.staged, 0);
         assert_eq!(large.staging, 0);
         lanes.finish(&large, Ok(()));

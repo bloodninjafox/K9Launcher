@@ -10,8 +10,8 @@
 //! its table dword 16 (x; below 0 for a ray that left the scene), at render size with the full
 //! reflection grid. Where the glass is in front of the upscale's depth, the pass below takes normal
 //! and roughness from the glass, specular albedo from F0 0.04 (`EnvBRDFApprox2` of
-//! [`super::convert`]) and the ray's distance, and writes the glass depth into the reflector depth
-//! that the specular motion pass starts its virtual point at. At the porch window the reflected
+//! [`super::convert`]) and the ray's distance. Specular motion reads the same layer to find
+//! the depth of the virtual point's reflecting surface. At the porch window the reflected
 //! leaves are about 2 m behind the pane, nearer than the room behind it. With the raw store of the
 //! alpha resolve (`reflection_color.rs` in `larp-shader`), the output error at the pane that
 //! reflects the far scene is 0.0008 at rest and 0.0099 in a slow pan, against 0.0016 and 0.0156
@@ -49,7 +49,7 @@ pub(crate) fn note(layer: usize, distance: usize, owner: Option<usize>) {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=4), UAV(u0, numDescriptors=4))"
+#define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=4), UAV(u0, numDescriptors=3))"
 cbuffer Constants : register(b0) {
     uint width;
     uint height;
@@ -73,7 +73,6 @@ Texture2D<uint> owner_in : register(t3);
 RWTexture2D<float4> specular_out : register(u0);
 RWTexture2D<float4> normals_out : register(u1);
 RWTexture2D<float> hit_out : register(u2);
-RWTexture2D<float> reflector_out : register(u3);
 
 float3 EnvBRDFApprox2(float3 SpecularColor, float alpha, float NoV) {
     NoV = abs(NoV);
@@ -105,10 +104,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     uint2 layer = layer_in[id.xy];
     float glass_depth = asfloat(layer.y);
-    float depth = depth_in[id.xy];
+    [branch] if ((layer.x & 0xffffff) == 0 || !(glass_depth > 0.0)) {
+        return;
+    }
     // Inverted depth: the glass is in front of or at the upscale's surface.
-    if ((layer.x & 0xffffff) == 0 || !(glass_depth > 0.0) || glass_depth < depth * 0.999) {
-        reflector_out[id.xy] = depth;
+    if (glass_depth < depth_in[id.xy] * 0.999) {
         return;
     }
     uint p = layer.x & 0xffffff;
@@ -187,7 +187,6 @@ void main(uint3 id : SV_DispatchThreadID) {
     specular_out[id.xy] = float4(EnvBRDFApprox2(0.04, roughness * roughness, n_dot_v), 1.0);
     normals_out[id.xy] = float4(n, roughness);
     hit_out[id.xy] = hit;
-    reflector_out[id.xy] = glass_depth;
 }
 "#;
 
@@ -214,21 +213,15 @@ fn made(device: &ID3D12Device) -> Result<&'static Made, String> {
         // SAFETY: the blob's own bytes; its root signature is inside it.
         unsafe {
             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes).map_err(|e| format!("glass guides: {e}"))?;
-            let pso: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
-                ..Default::default()
-            }).map_err(|e| format!("glass guides: {e}"))?;
+            let pso = crate::pipeline::host::embedded_compute(device, &root, bytes, "glass")
+                .map_err(|e| format!("glass guides: {e}"))?;
             Ok(Made { root, pso })
         }
     }).as_ref().map_err(Clone::clone)
 }
 
-/// The reflector depth texture of [`apply`], made again when the render size changes.
-static REFLECTOR: Mutex<Option<([u32; 2], ID3D12Resource)>> = Mutex::new(None);
-
 /// Update the three writable guides in place after a recent alpha resolve.
-/// The caller restores their read states. The returned glass depth is ready to read.
+/// The caller restores their read states. Keep the validated layer for specular motion.
 pub(super) fn apply(
     host: &crate::host::HostList,
     render: [u32; 2],
@@ -260,17 +253,6 @@ pub(super) fn apply(
     });
     let device = &crate::host::host().ok_or("no host device")?.device;
     let made = made(device)?;
-    let reflector = {
-        let mut target = REFLECTOR.lock().unwrap_or_else(|e| e.into_inner());
-        match target.as_ref() {
-            Some((size, texture)) if *size == render => texture.clone(),
-            _ => {
-                let texture = super::convert::texture(device, render, DXGI_FORMAT_R32_FLOAT).map_err(|e| format!("{name}: reflector depth: {e}"))?;
-                *target = Some((render, texture.clone()));
-                texture
-            }
-        }
-    };
     let mut words = [0u32; 20];
     words[..2].copy_from_slice(&render);
     words[16] = of_distance.Width as u32;
@@ -290,16 +272,16 @@ pub(super) fn apply(
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
     };
-    let slice = super::alloc_descriptors(device, 8).map_err(|e| format!("{name}: {e}"))?;
+    let slice = super::alloc_descriptors(device, 7).map_err(|e| format!("{name}: {e}"))?;
     // SAFETY: a disjoint slice in our shared ring with views of live textures; the list is open and
-    // keeps the textures. Inputs and reflector are readable, the three guides are in UAV state.
+    // keeps the textures. Inputs are readable, the three guides are in UAV state.
     unsafe {
         device.CreateShaderResourceView(&layer, Some(&srv(DXGI_FORMAT_R32G32_UINT)), slice.at(0));
         device.CreateShaderResourceView(primary_depth, Some(&srv(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)), slice.at(1));
         device.CreateShaderResourceView(&distance, Some(&srv(DXGI_FORMAT_R16G16_FLOAT)), slice.at(2));
         device.CreateShaderResourceView(owner.as_ref(), Some(&srv(DXGI_FORMAT_R32_UINT)), slice.at(3));
-        let targets = [&outputs[1], &outputs[2], &outputs[3], &reflector];
-        for (i, (texture, format)) in targets.iter().zip([DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_FLOAT]).enumerate() {
+        let targets = [&outputs[1], &outputs[2], &outputs[3]];
+        for (i, (texture, format)) in targets.iter().zip([DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT]).enumerate() {
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: format,
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
@@ -309,31 +291,21 @@ pub(super) fn apply(
         }
         crate::cardzones::own(host, "layer: RR glass guides");
         let list = &host.list;
-        let rest = D3D12_RESOURCE_STATES(super::convert::STATE as i32);
-        let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        // The shared guides stay writable from conversion through water and
-        // glass. Only the separate glass depth texture changes state here.
-        list.ResourceBarrier(&[
-            super::uav_barrier(targets[0]),
-            super::uav_barrier(targets[1]),
-            super::uav_barrier(targets[2]),
-            crate::host::transition(&reflector, rest, write),
-        ]);
+        list.ResourceBarrier(&targets.map(super::uav_barrier));
         list.SetDescriptorHeaps(&[Some(slice.heap.clone())]);
         list.SetComputeRootSignature(&made.root);
         list.SetPipelineState(&made.pso);
         list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         list.SetComputeRootDescriptorTable(1, slice.gpu_handle());
         list.Dispatch(render[0].div_ceil(8), render[1].div_ceil(8), 1);
-        list.ResourceBarrier(&[crate::host::transition(&reflector, write, rest)]);
-        for texture in [&layer, &distance, &reflector] {
+        for texture in [&layer, &distance] {
             host.keep(texture);
         }
         if let Some(o) = &owner {
             host.keep(o);
         }
     }
-    Ok(Some(reflector))
+    Ok(Some(layer))
 }
 
 #[cfg(all(test, windows))]

@@ -46,7 +46,7 @@ pub(crate) enum Described {
 
 /// An entry's class in a layout: its run of words (shader resource views,
 /// unordered access views, constant buffer views), in the order the title
-/// lays them out. An entry of [`entries`] is its index in the table with
+/// lays them out. An entry of [`Layout`] is its index in the table with
 /// the class at [`CLASS_SHIFT`].
 pub(crate) const SRV: u32 = 0;
 pub(crate) const UAV: u32 = 1;
@@ -122,11 +122,15 @@ pub(crate) fn unfilled(table: u64) -> Described {
     persistent().and_then(|p| p.at(table)).map_or(Described::None, Described::Persistent)
 }
 
-/// The size in slots of the table `described` describes, with its entries
-/// put into `out` (each its index in the table, its class at
-/// [`CLASS_SHIFT`]), read from its layout now. None for no description or
-/// no layout. An entry at or past the table's size is left out (said once).
-pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
+/// The current layout header. Read its words during this bind, even when
+/// the title has reused the same layout address.
+pub(crate) struct Layout {
+    address: u64,
+    pub(crate) count: u32,
+    runs: [usize; 3],
+}
+
+pub(crate) fn layout(described: Described) -> Option<Layout> {
     let (layout, persistent) = match described {
         Described::None => return None,
         Described::Transient(layout) => (layout, false),
@@ -148,9 +152,45 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     } else {
         [byte(11), byte(13), byte(15)]
     };
+    Some(Layout { address: layout, count, runs })
+}
+
+impl Layout {
+    /// Stream the layout against the previous list without copying its entries
+    /// or comparing the flags that the previous walk added. Malformed layouts
+    /// go through the ordinary decode and filtering path.
+    #[inline]
+    pub(crate) fn matches(&self, mut entries: &[u32]) -> bool {
+        const SHAPE: u32 = INDEX | 3 << CLASS_SHIFT;
+        if entries.len() != self.runs.iter().sum::<usize>() {
+            return false;
+        }
+        let mut at = self.address + 24;
+        for (class, n) in [SRV, UAV, CBV].into_iter().zip(self.runs) {
+            let (run, rest) = entries.split_at(n);
+            entries = rest;
+            for &old in run {
+                // SAFETY: the same layout words as in append_entries below.
+                let word = unsafe { (at as *const u32).read_unaligned() };
+                at += 4;
+                let index = word >> 16 & 0x3FF;
+                if index >= self.count || old & SHAPE != (index | class << CLASS_SHIFT) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) fn append_to(&self, out: &mut Vec<u32>) {
+        append_entries(self.address, self.count, self.runs, out);
+    }
+}
+
+fn append_entries(layout: u64, count: u32, runs: [usize; 3], out: &mut Vec<u32>) {
     let len = runs.iter().sum::<usize>();
     if len == 0 {
-        return Some(count);
+        return;
     }
     // Bulk-decode straight into `spare_capacity_mut` and validate once at the
     // end, keeping per-entry bounds checks and `Vec::push` growth out of the
@@ -178,7 +218,6 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     } else {
         append_valid_entries(layout, count, runs, out);
     }
-    Some(count)
 }
 
 /// Malformed-layout fallback: compacts valid entries in the same order.
@@ -211,6 +250,12 @@ fn append_valid_entries(layout: u64, count: u32, runs: [usize; 3], out: &mut Vec
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
+        let decoded = layout(described)?;
+        decoded.append_to(out);
+        Some(decoded.count)
+    }
 
     #[test]
     fn bulk_decode_appends_entries_and_fallback_omits_invalid_slots() {

@@ -104,10 +104,13 @@ void main(uint3 id : SV_DispatchThreadID) {
         return;
     }
     float4 water = water_in[id.xy];
-    float water_depth = water_depth_in[id.xy];
-    // Inverted depth: the water is in front of or at the upscale's surface.
     uint mask = (uint)round(saturate(water.a) * 255.0) & 63;
-    if (!any(water.rgb) || mask == 0 || !(water_depth > 0.0) || water_depth < depth_in[id.xy] * 0.999) {
+    [branch] if (!any(water.rgb) || mask == 0) {
+        return;
+    }
+    // Inverted depth: the water is in front of or at the upscale's surface.
+    float water_depth = water_depth_in[id.xy];
+    if (!(water_depth > 0.0) || water_depth < depth_in[id.xy] * 0.999) {
         return;
     }
     uint3 b = (uint3)round(saturate(water.rgb) * 255.0);
@@ -137,10 +140,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     int2 center = full ? int2(id.xy) : int2(id.xy >> 1);
     float distance = water_hit_in[center].x;
     bool has_owner = (flags & 2u) != 0u;
-    // Half-grid rays use bit 29 for skipped cells but do not require the full-grid trace bit.
-    uint mask_bits = full ? 0xa0000000u : 0x20000000u;
-    uint traced_bits = full ? 0x80000000u : 0u;
-    bool center_traced = has_owner ? (water_owner_in[center] & mask_bits) == traced_bits : true;
+    // Screen-space hits also carry valid distances. Bit 29 covers skipped and empty cells.
+    const uint skipped = 0x20000000u;
+    bool center_traced = has_owner ? (water_owner_in[center] & skipped) == 0u : true;
 #ifdef WATER_REPAIR
     bool missing = !center_traced || !isfinite(distance) || distance == 0.0;
     bool defer = missing && (flags & 4u) != 0u;
@@ -166,7 +168,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             }
             if (has_owner) {
                 uint ow = water_owner_in[sp];
-                if ((ow & mask_bits) != traced_bits) {
+                if ((ow & skipped) != 0u) {
                     continue;
                 }
             }
@@ -222,11 +224,8 @@ fn made(device: &ID3D12Device) -> Result<&'static Made, String> {
         // SAFETY: the blob's own bytes; its root signature is inside it.
         unsafe {
             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes).map_err(|e| format!("water guides: {e}"))?;
-            let pso: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
-                ..Default::default()
-            }).map_err(|e| format!("water guides: {e}"))?;
+            let pso = crate::pipeline::host::embedded_compute(device, &root, bytes, "water")
+                .map_err(|e| format!("water guides: {e}"))?;
             // Keep the ordinary shader unchanged. The optional graph only repairs missing
             // distances; computing the BRDF under DXC changed a few half-float results.
             let repair = if std::env::var_os("LARP_RR_WATER_GRAPH").is_some_and(|s| s == "1") {

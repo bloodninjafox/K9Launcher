@@ -530,6 +530,14 @@ pub(crate) fn finish(list: &HostList, state: &mut crate::draw::State, prepared: 
 }
 
 #[test]
+fn both_sharpening_modes_compile() {
+    use windows::core::s;
+    for hdr in [false, true] {
+        crate::host::compile(&source(hdr), s!("main"), s!("cs_5_1")).expect("NIS sharpening shader");
+    }
+}
+
+#[test]
 fn direct_input_requires_a_single_full_surface() {
     let mut d = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,

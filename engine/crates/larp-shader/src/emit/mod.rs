@@ -239,8 +239,9 @@ const MATERIAL_MASKS: [u8; 16] = [0xe0, 0x06, 0xfc, 0x6e, 0x5e, 0x9c, 0xd5, 0xed
 /// the opaque ray pre-pass gives it no ray (the tiled reflection upscale fills it from neighbours).
 pub(crate) const REFLECTION_DITHER_TESTS: [usize; 8] = [0x334c, 0x3408, 0x34b8, 0x3730, 0x37dc, 0x3a68, 0x3b14, 0x3bc4];
 
+/// Only opt into the old hard cutoff when the title's gradient noise is explicitly disabled.
 pub(crate) fn reflection_dither(digest: [u8; 16]) -> bool {
-    digest == MATERIAL_MASKS && rr_enabled()
+    digest == MATERIAL_MASKS && rr_enabled() && std::env::var("LARP_RR_RAW_MASK_NOISE").as_deref() == Ok("0")
 }
 
 /// The iteration count after which a translated loop is left, per lane and

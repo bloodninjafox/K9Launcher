@@ -289,8 +289,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 id : SV_D
             sm_z[ty][tx] = sz;
             sm_n[ty][tx] = sn;
         }
+        // The tile flag is uniform after the group sync above.
+        GroupMemoryBarrierWithGroupSync();
     }
-    GroupMemoryBarrierWithGroupSync();
 
     if (!in_bounds) {
         return;
@@ -464,11 +465,7 @@ impl Made {
         // SAFETY: the blob's own bytes; its root signature is inside it.
         unsafe {
             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
-            let pso: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
-                ..Default::default()
-            })?;
+            let pso = crate::pipeline::host::embedded_compute(device, &root, bytes, "guides")?;
             Ok(Made { root, pso, brdf })
         }
     }

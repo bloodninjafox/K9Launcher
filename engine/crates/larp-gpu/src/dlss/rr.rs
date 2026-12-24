@@ -769,7 +769,8 @@ impl RecordedView {
                 && sample.viewport == observation.viewport
                 && sample.view == observation.view
         }) {
-            existing.prepass |= observation.prepass;
+            // A camera seen in both passes has velocity data in either recording order.
+            existing.prepass &= observation.prepass;
             return;
         }
         if views.len() >= 32 {
@@ -786,6 +787,10 @@ impl RecordedView {
             && (self.viewport[1] - render[1] as f32).abs() < 1.0
     }
 
+    fn rank(&self, now: u64) -> (u64, bool, bool, bool) {
+        (self.frame.abs_diff(now), self.frame > now, self.consumed, self.prepass)
+    }
+
     fn fits(&self, render: [u32; 2], jitter: [f32; 2], now: u64, depth_serial: u64) -> bool {
         self.fits_surface(render, now, depth_serial)
             && (0..2).all(|axis| {
@@ -796,6 +801,23 @@ impl RecordedView {
 }
 
 static VIEWS: Mutex<VecDeque<RecordedView>> = Mutex::new(VecDeque::new());
+
+// Tile stamps use the projection's displacement, which can have the
+// opposite sign from the sample offset passed to NGX. Only a matching
+// camera on this frame and depth surface can establish that difference.
+fn guide_jitter(views: &VecDeque<RecordedView>, render: [u32; 2], jitter: [f32; 2], now: u64, depth: u64) -> [f32; 2] {
+    let opposite = jitter.map(|v| -v);
+    let mut matched = jitter;
+    for sample in views.iter().rev().filter(|s| s.frame == now) {
+        if sample.fits(render, jitter, now, depth) {
+            return jitter;
+        }
+        if sample.fits(render, opposite, now, depth) {
+            matched = opposite;
+        }
+    }
+    matched
+}
 
 /// Frame counter read by the reflection prepass PCG3D hash (`USER_REFLECTION_FRAME`).
 pub(crate) fn reflection_sample_frame() -> u32 {
@@ -877,13 +899,13 @@ pub(crate) fn note_view(constants: &[u8; 480], viewport: Option<[f32; 2]>, depth
 /// Matches a recorded camera to the upscale dispatch with an exact jitter match.
 fn associate_view(render: [u32; 2], jitter: [f32; 2], now: u64, depth_serial: u64) -> Option<View> {
     let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    let idx = views
-        .iter()
-        .rposition(|s| !s.consumed && !s.prepass && s.fits(render, jitter, now, depth_serial))
-        .or_else(|| views.iter().rposition(|s| !s.consumed && s.fits(render, jitter, now, depth_serial)))
-        .or_else(|| views.iter().rposition(|s| s.fits(render, jitter, now, depth_serial)))?;
-    views[idx].consumed = true;
-    Some(views[idx].view)
+    let matched = views
+        .iter_mut()
+        .rev()
+        .filter(|s| s.fits(render, jitter, now, depth_serial))
+        .min_by_key(|s| s.rank(now))?;
+    matched.consumed = true;
+    Some(matched.view)
 }
 
 /// Multi-thread recording race fallback: returns the freshest camera recorded on the same
@@ -891,11 +913,12 @@ fn associate_view(render: [u32; 2], jitter: [f32; 2], now: u64, depth_serial: u6
 /// an undenoised DLSS SR frame when the velocity/reflection thread records after DLSS.
 fn recent_surface_view(render: [u32; 2], now: u64, depth_serial: u64) -> Option<View> {
     let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    let idx = views
+    views
         .iter()
-        .rposition(|s| !s.prepass && s.fits_surface(render, now, depth_serial))
-        .or_else(|| views.iter().rposition(|s| s.fits_surface(render, now, depth_serial)))?;
-    Some(views[idx].view)
+        .rev()
+        .filter(|s| s.fits_surface(render, now, depth_serial))
+        .min_by_key(|s| s.rank(now))
+        .map(|s| s.view)
 }
 
 /// Prepared guide textures and camera state for one Ray Reconstruction dispatch.
@@ -906,7 +929,7 @@ pub(super) struct Guides {
     pub roughness: Option<ID3D12Resource>,
     pub specular_hit_distance: Option<ID3D12Resource>,
     pub specular_motion: Option<ID3D12Resource>,
-    pub reflector_depth: Option<ID3D12Resource>,
+    pub glass_layer: Option<ID3D12Resource>,
     pub hit_owners: Option<usize>,
     pub view: View,
     pub packed: bool,
@@ -957,6 +980,7 @@ pub(super) fn prepared_texture(
 
 /// Dispatch inputs needed to gather guides and build specular motion vectors.
 pub(super) struct DispatchInfo<'a> {
+    pub dispatch_number: u64,
     pub render: [u32; 2],
     pub native: bool,
     pub jitter: [f32; 2],
@@ -1010,13 +1034,17 @@ pub(super) fn gather(host: &crate::host::HostList, info: &DispatchInfo<'_>) -> O
             bound.size[0], bound.size[1], info.render[0], info.render[1]
         ));
     }
+    let jitter = depth_serial.map_or(info.jitter, |serial| {
+        let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        guide_jitter(&views, info.render, info.jitter, now, serial)
+    });
     let reflection = if hit::requested() && map.converts() && map.specular_motion.is_none() {
-        hit::take(host, now, info.depth_title, info.jitter, info.render)
+        hit::take(host, now, info.depth_title, jitter, info.render)
     } else {
         None
     };
     let matched_view = depth_serial
-        .and_then(|serial| associate_view(info.render, info.jitter, now, serial))
+        .and_then(|serial| associate_view(info.render, jitter, now, serial))
         .or_else(|| reflection.as_ref().and_then(|h| h.view))
         .map(|v| (v, true))
         .or_else(|| depth_serial.and_then(|serial| recent_surface_view(info.render, now, serial)).map(|v| (v, false)));
@@ -1131,7 +1159,7 @@ pub(super) fn gather(host: &crate::host::HostList, info: &DispatchInfo<'_>) -> O
         let made = match convert::record(
             host,
             info.render,
-            info.jitter,
+            jitter,
             convert::Kinds::of(map),
             &inputs,
             hit_distance.as_ref(),
@@ -1148,12 +1176,12 @@ pub(super) fn gather(host: &crate::host::HostList, info: &DispatchInfo<'_>) -> O
                 Err(why) => once!(warn, "Ray Reconstruction: {why}"),
             }
         }
-        let mut reflector_depth = None;
+        let mut glass_layer = None;
         if glass_guides {
             match glass::apply(host, info.render, &made, Some(view), info.primary_depth, &mut held, FRESH_FRAMES) {
-                Ok(Some(depth)) => {
+                Ok(Some(layer)) => {
                     once!(info, "Ray Reconstruction: guides of glass");
-                    reflector_depth = Some(depth);
+                    glass_layer = Some(layer);
                 }
                 Ok(None) => {}
                 Err(why) => once!(warn, "Ray Reconstruction: {why}"),
@@ -1171,7 +1199,7 @@ pub(super) fn gather(host: &crate::host::HostList, info: &DispatchInfo<'_>) -> O
             roughness: None,
             specular_hit_distance: hit_distance.is_some().then_some(hit_tex),
             specular_motion,
-            reflector_depth,
+            glass_layer,
             hit_owners,
             view,
             packed: true,
@@ -1179,8 +1207,6 @@ pub(super) fn gather(host: &crate::host::HostList, info: &DispatchInfo<'_>) -> O
         };
         if exact_jitter {
             attach_specular_motion(host, info, &mut guides);
-        } else {
-            VIEW_SEQ.fetch_add(1, Relaxed);
         }
         return Some(guides);
     }
@@ -1230,7 +1256,7 @@ pub(super) fn gather(host: &crate::host::HostList, info: &DispatchInfo<'_>) -> O
         roughness,
         specular_hit_distance: None,
         specular_motion,
-        reflector_depth: None,
+        glass_layer: None,
         hit_owners: None,
         view,
         packed: map.roughness == Roughness::Packed,
@@ -1240,7 +1266,6 @@ pub(super) fn gather(host: &crate::host::HostList, info: &DispatchInfo<'_>) -> O
 
 /// Last camera view observed by RR, paired with its dispatch sequence number.
 static LAST_VIEW: Mutex<Option<(u64, View)>> = Mutex::new(None);
-static VIEW_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Converts NGX pixel-space motion scale (`MV.Scale.X/Y`) into the UV-space scale expected by
 /// `specular_motion.rs` (`motion_out * MV.Scale == prev_px - curr_px`).
@@ -1254,10 +1279,11 @@ fn specular_mvec_scale(pixel_scale: [f32; 2], render: [u32; 2]) -> [f32; 2] {
 /// Builds specular motion vectors from the converted hit distance and reflected-object
 /// transforms, replacing `specular_hit_distance` when successful.
 fn attach_specular_motion(host: &crate::host::HostList, info: &DispatchInfo<'_>, guides: &mut Guides) {
-    let seq = VIEW_SEQ.fetch_add(1, Relaxed) + 1;
+    // A missed guide, skipped dispatch or SR fallback breaks reprojection.
+    let seq = info.dispatch_number;
     let previous = {
         let mut last = LAST_VIEW.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = last.filter(|(prev_seq, _)| *prev_seq + 1 == seq).map(|(_, v)| v);
+        let prev = last.filter(|(prev_seq, _)| prev_seq.wrapping_add(1) == seq).map(|(_, v)| v);
         *last = Some((seq, guides.view));
         prev
     };
@@ -1277,7 +1303,7 @@ fn attach_specular_motion(host: &crate::host::HostList, info: &DispatchInfo<'_>,
             specular_motion::record(
                 host,
                 info.render,
-                guides.reflector_depth.as_ref().unwrap_or(info.primary_depth),
+                guides.glass_layer.as_ref(),
                 info.primary_depth,
                 info.primary_motion,
                 hit_tex,
@@ -1307,15 +1333,18 @@ fn warn_undenoised_fallback() {
 
 fn fallback(why: &str) -> Option<Guides> {
     FELL_BACK.fetch_add(1, Relaxed);
-    static LAST: Mutex<String> = Mutex::new(String::new());
+    // A successful RR frame ends the previous fallback episode, even if the next reason is identical.
+    static LAST: Mutex<(u64, String)> = Mutex::new((0, String::new()));
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if *last != why {
+    let used = USED.load(Relaxed);
+    if last.0 != used || last.1 != why {
         tracing::warn!(
-            used = USED.load(Relaxed),
+            used,
             fell_back = FELL_BACK.load(Relaxed),
             "Ray Reconstruction: {why}; DLSS Super Resolution upscales this frame"
         );
-        why.clone_into(&mut last);
+        last.0 = used;
+        why.clone_into(&mut last.1);
     }
     warn_undenoised_fallback();
     None
@@ -1442,6 +1471,23 @@ mod tests {
         assert!(sample(100).fits_surface(render, 104, 42));
         assert!(!sample(100).fits_surface(render, 104, 99));
         assert!(!sample(100).fits_surface([1280, 720], 104, 42));
+        let views = VecDeque::from([sample(104)]);
+        let reversed = jitter.map(|v| -v);
+        assert_eq!(guide_jitter(&views, render, reversed, 104, 42), jitter);
+        assert_eq!(guide_jitter(&views, render, jitter, 104, 42), jitter);
+        assert_eq!(guide_jitter(&views, render, reversed, 105, 42), reversed);
+        assert_eq!(guide_jitter(&views, render, reversed, 104, 43), reversed);
+        for first in [true, false] {
+            let mut views = VecDeque::new();
+            RecordedView::push(&mut views, RecordedView { prepass: first, ..sample(104) });
+            RecordedView::push(&mut views, RecordedView { prepass: !first, ..sample(104) });
+            assert_eq!(views.len(), 1);
+            assert!(!views[0].prepass);
+        }
+        let current = RecordedView { prepass: true, ..sample(104) };
+        assert!(current.rank(104) < sample(103).rank(104));
+        assert!(sample(104).rank(104) < current.rank(104));
+        assert!(sample(103).rank(104) < sample(105).rank(104));
     }
 
     #[test]

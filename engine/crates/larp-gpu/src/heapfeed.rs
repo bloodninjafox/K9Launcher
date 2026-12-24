@@ -7,8 +7,9 @@
 //! which is the layer's only copy of it (`crate::shadow`, the fed heap).
 //! Its whole range goes up once when it is made ([`fill`]). After that the
 //! title-side hooks call [`written`] with each range the title announces:
-//! the bytes are taken from title memory into upload memory at once, on the
-//! caller's thread, and a copy of them into the card buffer is queued.
+//! the bytes are taken into upload memory at once, except for final frame
+//! heap write-backs eligible as direct sources ([`frame_written`]).
+//! Their copy into the card buffer is queued on the same thread.
 //! Ahead of every host submission the copies queued so far go to the copy
 //! queue (`crate::host`, `Host::copy_send`), and the submission's queue
 //! waits for them (`Host::behind_copies`). Nothing comes back from the card
@@ -183,13 +184,15 @@ pub struct Region {
     pub to: usize,
 }
 
-/// A copy queued: `len` bytes from `offset` of upload buffer `buffer` (cut
-/// from arena `arena`, `crate::staging::Piece`), to offset `at` of the card
-/// buffer.
-struct Queued {
+struct Source {
     buffer: ID3D12Resource,
-    offset: u64,
     arena: Option<usize>,
+}
+
+/// Consecutive pieces of the same arena share one resource and fence ticket.
+struct Queued {
+    source: usize,
+    offset: u64,
     at: u64,
     len: u64,
 }
@@ -215,6 +218,7 @@ struct Heap {
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
+    sources: Vec<Source>,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
@@ -235,6 +239,7 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
+    sources: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made, 6, crate::host::copies_finished),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -327,7 +332,15 @@ impl Feed {
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let len = (to - from) as u64;
-        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        let tail = self.sources.last().and_then(|s| s.arena).and_then(|i| self.staging.extend_pending(i, len));
+        let (offset, data) = if let Some(tail) = tail {
+            tail
+        } else {
+            let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+            self.sources.push(Source { buffer, arena });
+            (offset, data)
+        };
+        let copy = Queued { source: self.sources.len() - 1, offset, at: (from - start) as u64, len };
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
@@ -337,12 +350,12 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+            self.queued.push(copy);
             QUEUED.store(true, Ordering::Release);
             return Ok(());
         }
         take(from, data, to - from);
-        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+        self.queued.push(copy);
         QUEUED.store(true, Ordering::Release);
         Ok(())
     }
@@ -465,6 +478,45 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize
         out.push((at, to));
     }
     out
+}
+
+/// The frame job completed this bottom-up range. The title owns the frame
+/// buffer until the lists consuming it retire, behind our copy fence.
+/// Other events, especially recyclable transient pages, need a snapshot.
+pub fn frame_written(address: usize, len: usize) {
+    if len < 4096 || !on() || !holds(address as u64, len as u64) || !crate::inplace::enabled()
+        || !queue_frame(address, len)
+    {
+        written(address, len, Event::WriteBack);
+    }
+}
+
+fn queue_frame(address: usize, len: usize) -> bool {
+    #[cfg(feature = "diagnostics")]
+    if check_on() {
+        return false;
+    }
+    let Some(end) = address.checked_add(len) else { return false };
+    let Some(_guard) = crate::watch::title_memory_reading_now(address, len) else { return false };
+    let Some((buffer, offset)) = crate::inplace::source(address, len) else { return false };
+    let mut feed = feed();
+    let Some(heap) = &feed.heap else { return false };
+    if address < heap.start || end > heap.end || feed.cards_own.iter().any(|&(a, b)| a < end && b > address) {
+        return false;
+    }
+    let at = (address - heap.start) as u64;
+    let source = feed.sources.len();
+    feed.sources.push(Source { buffer, arena: None });
+    feed.queued.push(Queued { source, offset, at, len: len as u64 });
+    QUEUED.store(true, Ordering::Release);
+    drop(feed);
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        count(2 * Event::WriteBack as usize, 1);
+        count(2 * Event::WriteBack as usize + 1, len as u64);
+    }
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| tracing::info!(len, "fed heap: direct frame write-back queued (LARP_INPLACE)"));
+    true
 }
 
 /// These bytes of title memory, `[address, address + len)`, are final now
@@ -1543,7 +1595,7 @@ pub(crate) fn line(frames: f64) {
 /// upload piece also begins where that copy's ends), within [`LIE_NEAR`]
 /// bytes behind it and those bytes, within [`LIE_CLOSE`] and those bytes,
 /// and further.
-static LIE: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+static LIE: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 const LIE_NEAR: u64 = 64;
 const LIE_CLOSE: u64 = 4096;
 
@@ -1551,10 +1603,11 @@ const LIE_CLOSE: u64 = 4096;
 /// what fewer and larger copies could be: copies that touch are one copy
 /// if their upload pieces touch as well; copies with a gap between are one
 /// only by a copy that writes the gap too.
-fn lie(queued: &[Queued]) {
+fn lie(queued: &[Queued], sources: &[Source]) {
     let mut order: Vec<&Queued> = queued.iter().collect();
     order.sort_unstable_by_key(|q| q.at);
-    let mut counts = [0u64; 10];
+    let mut counts = [0u64; 11];
+    counts[10] = sources.len() as u64;
     (counts[0], counts[1]) = (1, order.len() as u64);
     // The copy before that reaches furthest.
     let mut reach: Option<&Queued> = None;
@@ -1565,7 +1618,7 @@ fn lie(queued: &[Queued]) {
                 None => counts[2] += 1,
                 Some(0) => {
                     counts[3] += 1;
-                    counts[4] += u64::from(q.buffer == r.buffer && q.offset == r.offset + r.len);
+                    counts[4] += u64::from(sources[q.source].buffer == sources[r.source].buffer && q.offset == r.offset + r.len);
                 }
                 Some(gap) if gap <= LIE_NEAR => (counts[5], counts[6]) = (counts[5] + 1, counts[6] + gap),
                 Some(gap) if gap <= LIE_CLOSE => (counts[7], counts[8]) = (counts[7] + 1, counts[8] + gap),
@@ -1589,7 +1642,7 @@ fn lie_line(frames: f64) {
         return;
     }
     tracing::info!(
-        "the fed graphics heap's copies by where they lie (LARP_CARD_TIMES), per frame: {:.1} sends of {:.1} copies; sorted by where they go in their send, each against the furthest byte those before it reach: {:.1} begin          before it, {:.1} at it ({:.1} of them with their upload pieces touching too), {:.1} within {LIE_NEAR} bytes          behind it ({:.0} bytes between), {:.1} within {LIE_CLOSE} ({:.1} KB between), {:.1} further; the first of          each send and those further make {:.1} blocks",
+        "the fed graphics heap's copies by where they lie (LARP_CARD_TIMES), per frame: {:.1} sends of {:.1} copies; sorted by where they go in their send, each against the furthest byte those before it reach: {:.1} begin          before it, {:.1} at it ({:.1} of them with their upload pieces touching too), {:.1} within {LIE_NEAR} bytes          behind it ({:.0} bytes between), {:.1} within {LIE_CLOSE} ({:.1} KB between), {:.1} further; the first of          each send and those further make {:.1} blocks with {:.1} upload references",
         c[0],
         c[1],
         c[2],
@@ -1601,6 +1654,7 @@ fn lie_line(frames: f64) {
         c[8] / 1e3,
         c[9],
         c[0] + c[9],
+        c[10],
     );
 }
 
@@ -1611,12 +1665,13 @@ pub(crate) fn queued() -> bool {
 
 pub(crate) struct Taken {
     queued: Vec<Queued>,
+    sources: Vec<Source>,
     buffer: ID3D12Resource,
 }
 
 thread_local! {
     // Keep only the allocation, with no COM references left from the last send.
-    static COPY_QUEUE_SPARE: std::cell::Cell<Vec<Queued>> = const { std::cell::Cell::new(Vec::new()) };
+    static COPY_QUEUE_SPARE: std::cell::Cell<(Vec<Queued>, Vec<Source>)> = const { std::cell::Cell::new((Vec::new(), Vec::new())) };
 }
 
 impl Taken {
@@ -1624,7 +1679,7 @@ impl Taken {
         self.queued.iter().map(|q| CopyUp {
             class: CopyClass::Heap,
             to: &self.buffer,
-            from: &q.buffer,
+            from: &self.sources[q.source].buffer,
             offset: q.offset,
             at: q.at,
             len: q.len,
@@ -1634,13 +1689,14 @@ impl Taken {
     pub(crate) fn sent(mut self, fence: u64, held: &mut Vec<ID3D12Resource>) {
         {
             let mut feed = feed();
-            for q in &self.queued {
-                feed.staging.taken(q.arena, fence);
+            for source in &self.sources {
+                feed.staging.taken(source.arena, fence);
             }
         }
-        held.extend(self.queued.drain(..).filter(|q| q.arena.is_none()).map(|q| q.buffer));
-        if self.queued.capacity() <= 4096 {
-            COPY_QUEUE_SPARE.with(|spare| spare.set(self.queued));
+        held.extend(self.sources.drain(..).filter(|s| s.arena.is_none()).map(|s| s.buffer));
+        self.queued.clear();
+        if self.queued.capacity() <= 8192 && self.sources.capacity() <= 256 {
+            COPY_QUEUE_SPARE.with(|spare| spare.set((self.queued, self.sources)));
         }
     }
 }
@@ -1650,18 +1706,20 @@ pub(crate) fn take_for_send() -> Option<Taken> {
     if !queued() {
         return None;
     }
-    let (queued, buffer) = {
+    let (queued, sources, buffer) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::replace(&mut feed.queued, COPY_QUEUE_SPARE.with(|spare| spare.take()));
+        let spare = COPY_QUEUE_SPARE.with(|spare| spare.take());
+        let queued = std::mem::replace(&mut feed.queued, spare.0);
+        let sources = std::mem::replace(&mut feed.sources, spare.1);
         let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
+        (queued, sources, heap.shadow.buffer.clone())
     };
     if queued.is_empty() {
         return None;
     }
     if crate::cardzones::times() {
-        lie(&queued);
+        lie(&queued, &sources);
     }
-    Some(Taken { queued, buffer })
+    Some(Taken { queued, sources, buffer })
 }

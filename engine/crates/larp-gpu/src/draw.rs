@@ -978,9 +978,7 @@ struct Built {
     prior: bool,
     layout: u64,
     records: Vec<Option<[u64; 4]>>,
-    /// The entries and the bytes' slots of the list before, while a build
-    /// reads them (kept for their room).
-    before: Vec<u32>,
+    /// The previous list's bytes slots, in entry order, during a rebuild.
     before_bytes: Vec<u32>,
     /// During the bind that built the list from the list before: the
     /// entries the build found anew, a bit by the entry's slot of the table
@@ -1055,7 +1053,6 @@ impl Built {
         reuse_built_vec(&mut self.words);
         reuse_built_vec(&mut self.bytes);
         reuse_built_vec(&mut self.records);
-        reuse_built_vec(&mut self.before);
         reuse_built_vec(&mut self.before_bytes);
         reuse_built_vec(&mut self.found);
     }
@@ -2796,8 +2793,7 @@ impl State {
             crate::draw::viewports(list, &self.viewports);
         }
         if !self.scissors.is_empty() {
-            let rects = std::mem::take(&mut self.scissors);
-            self.set_scissors(list, &rects);
+            crate::draw::scissors(list, &self.scissors);
         }
         if let Some(factor) = self.blend {
             crate::draw::blend_factor(list, Some(&factor));
@@ -5379,33 +5375,29 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, false, true)
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
-                    #[cfg(feature = "diagnostics")]
-                    list.note_op(|| self.op_text(format!("mesh {x}"), false));
-                    #[cfg(not(feature = "diagnostics"))]
-                    list.note_program(|| self.program_text("mesh"));
-                    #[cfg(feature = "diagnostics")]
-                    self.draw_bytes(list, None);
-                    #[cfg(feature = "diagnostics")]
-                    let cells = self.cells_before(list);
-                    #[cfg(feature = "diagnostics")]
-                    let recorded = self.record_before(list, false, || format!("mesh {x}"));
-                    list.mark_graphics(self.draw_writes, false);
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
-                    #[cfg(feature = "diagnostics")]
-                    crate::passrec::after(list, recorded);
-                    #[cfg(feature = "diagnostics")]
-                    self.cells_after(list, cells);
-                    #[cfg(feature = "diagnostics")]
-                    self.note_views(list, false, None);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
-                    true
-                }
-                Err(_) => false,
-            };
+        let ran = self.prepare_for(list, false, true);
+        if ran {
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("mesh {x}"), false));
+            #[cfg(not(feature = "diagnostics"))]
+            list.note_program(|| self.program_text("mesh"));
+            #[cfg(feature = "diagnostics")]
+            self.draw_bytes(list, None);
+            #[cfg(feature = "diagnostics")]
+            let cells = self.cells_before(list);
+            #[cfg(feature = "diagnostics")]
+            let recorded = self.record_before(list, false, || format!("mesh {x}"));
+            list.mark_graphics(self.draw_writes, false);
+            // SAFETY: an open list with everything set.
+            unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            #[cfg(feature = "diagnostics")]
+            crate::passrec::after(list, recorded);
+            #[cfg(feature = "diagnostics")]
+            self.cells_after(list, cells);
+            #[cfg(feature = "diagnostics")]
+            self.note_views(list, false, None);
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+        }
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -5879,16 +5871,7 @@ impl State {
                 && built.heap == heap_key
                 && built.counts.moved == now.moved;
             built.made = false;
-            std::mem::swap(&mut built.entries, &mut built.before);
-            std::mem::swap(&mut built.bytes, &mut built.before_bytes);
-            built.entries.clear();
-            built.bytes.clear();
-            let count = tablefill::entries(described, &mut built.entries)?;
-            const SHAPE: u32 = tablefill::INDEX | 3 << tablefill::CLASS_SHIFT;
-            let from_before = from_before
-                && count == built.count
-                && built.entries.len() == built.before.len()
-                && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
+            let (count, from_before) = built.read_layout(described, from_before)?;
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
@@ -5917,7 +5900,7 @@ impl State {
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
-                let before = (from_before && record.is_some() && built.records[i] == record).then(|| built.before[i]);
+                let before = (from_before && record.is_some() && built.records[i] == record).then_some(e);
                 let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&k);
                 next_bytes += usize::from(was_bytes);
                 // Carried: a staged view's slot or the null slot, bytes'
@@ -7542,6 +7525,27 @@ fn walked(entry: u32, found: &Entry) -> u32 {
 }
 
 impl Built {
+    /// Keep the previous entries and their walk flags only when every record
+    /// and slot can be indexed and the layout still names the same entries.
+    fn read_layout(&mut self, described: Described, prior: bool) -> Option<(u32, bool)> {
+        let layout = crate::tablefill::layout(described)?;
+        let slots = layout.count.max(1) as usize;
+        let carry = prior
+            && layout.count == self.count
+            && self.records.len() == self.entries.len()
+            && self.words.len() == slots
+            && self.at.len() == slots
+            && layout.matches(&self.entries);
+        if carry {
+            std::mem::swap(&mut self.bytes, &mut self.before_bytes);
+        } else {
+            self.entries.clear();
+            layout.append_to(&mut self.entries);
+        }
+        self.bytes.clear();
+        Some((layout.count, carry))
+    }
+
     /// Sets `owed` and `owing` by the entries that are [`OWED`].
     fn owe(&mut self) {
         self.owing.clear();
@@ -7981,11 +7985,9 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("DEPTH BOUNDS {min}..{max}")
     });
-    if crate::host::host().is_some_and(|h| h.depth_bounds())
-        && let Ok(l1) = list.list.cast::<ID3D12GraphicsCommandList1>()
-    {
+    if crate::host::host().is_some_and(|h| h.depth_bounds()) {
         // SAFETY: an open list on a device that supports depth bounds.
-        unsafe { l1.OMSetDepthBounds(min, max) };
+        unsafe { list.list7.OMSetDepthBounds(min, max) };
     }
 }
 
@@ -8125,6 +8127,91 @@ mod tests {
         assert!(state.tables_gone);
         state.reset(std::ptr::null());
         assert!(!state.tables_gone);
+    }
+}
+
+#[cfg(test)]
+mod descriptor_layout_tests {
+    use super::{Built, Described, LASTS_SHIFT, OWED, OWN_SHIFT};
+    use crate::tablefill::{CBV, CLASS_SHIFT, UAV};
+
+    fn fixture() -> ([u8; 36], Built) {
+        let mut data = [0; 36];
+        data[8] = 6;
+        data[11] = 1;
+        data[13] = 1;
+        data[15] = 1;
+        data[26] = 1;
+        data[30] = 4;
+        data[34] = 2;
+        let built = Built {
+            count: 6,
+            entries: vec![
+                1 | OWED,
+                4 | UAV << CLASS_SHIFT | 3 << OWN_SHIFT,
+                2 | CBV << CLASS_SHIFT | 1 << LASTS_SHIFT,
+            ],
+            bytes: vec![4],
+            records: vec![None; 3],
+            words: vec![0; 6],
+            at: vec![0; 6],
+            ..Built::default()
+        };
+        (data, built)
+    }
+
+    #[test]
+    fn matching_layout_keeps_flags_and_previous_bytes_until_records_are_checked() {
+        let (data, mut built) = fixture();
+        let before = built.entries.clone();
+        let described = Described::Transient(data.as_ptr() as u64);
+        assert_eq!(built.read_layout(described, true), Some((6, true)));
+        assert_eq!(built.entries, before);
+        assert_eq!(built.before_bytes, [4]);
+        assert!(built.bytes.is_empty());
+        assert_eq!(built.read_layout(described, false), Some((6, false)));
+        assert_eq!(built.entries, [1, 4 | UAV << CLASS_SHIFT, 2 | CBV << CLASS_SHIFT]);
+    }
+
+    #[test]
+    fn changed_layout_rebuilds_all_entries_even_at_the_same_address() {
+        let (mut data, mut built) = fixture();
+        let describe = |data: &[u8]| Described::Transient(data.as_ptr() as u64);
+        data[34] = 3;
+        assert_eq!(built.read_layout(describe(&data), true), Some((6, false)));
+        assert_eq!(built.entries, [1, 4 | UAV << CLASS_SHIFT, 3 | CBV << CLASS_SHIFT]);
+        data[11] = 0;
+        data[13] = 2;
+        assert_eq!(built.read_layout(describe(&data), true), Some((6, false)));
+        assert_eq!(built.entries[0], 1 | UAV << CLASS_SHIFT);
+        data[15] = 0;
+        assert_eq!(built.read_layout(describe(&data), true), Some((6, false)));
+        assert_eq!(built.entries, [1 | UAV << CLASS_SHIFT, 4 | UAV << CLASS_SHIFT]);
+    }
+
+    #[test]
+    fn empty_tables_still_require_a_word_and_slot() {
+        let data = [0u8; 24];
+        let described = Described::Transient(data.as_ptr() as u64);
+        let mut built = Built::default();
+        assert_eq!(built.read_layout(described, true), Some((0, false)));
+        built.words.push(0);
+        built.at.push(0);
+        assert_eq!(built.read_layout(described, true), Some((0, true)));
+        assert_eq!(built.read_layout(Described::None, true), None);
+    }
+
+    #[test]
+    fn inconsistent_storage_forces_a_full_rebuild() {
+        for (records, words, places) in [(2, 6, 6), (4, 6, 6), (3, 5, 6), (3, 6, 5)] {
+            let (data, mut built) = fixture();
+            built.records.resize(records, None);
+            built.words.resize(words, 0);
+            built.at.resize(places, 0);
+            let described = Described::Transient(data.as_ptr() as u64);
+            assert_eq!(built.read_layout(described, true), Some((6, false)));
+            assert_eq!(built.entries, [1, 4 | UAV << CLASS_SHIFT, 2 | CBV << CLASS_SHIFT]);
+        }
     }
 }
 

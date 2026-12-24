@@ -6,7 +6,6 @@
 
 mod choices;
 mod cursor_host;
-mod kerosene;
 mod saves;
 mod window;
 
@@ -555,6 +554,18 @@ fn frame_warp_runtime(engine: &Path) -> bool {
     engine.with_file_name("reflex2").join("nvngx_latewarp.dll").is_file()
 }
 
+// Only reuse a successful local conversion test on the same GPU model and driver.
+fn verified_rtz(engine: &Path) -> bool {
+    let Ok(stamp) = std::fs::read_to_string(engine.with_file_name("rtz-verified.txt")) else { return false };
+    let Some(root) = std::env::var_os("SystemRoot") else { return false };
+    let Ok(info) = Command::new(Path::new(&root).join("System32/nvidia-smi.exe"))
+        .args(["--query-gpu=pci.device_id,driver_version", "--format=csv,noheader,nounits"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output() else { return false };
+    let gpu = String::from_utf8_lossy(&info.stdout);
+    info.status.success() && gpu.lines().count() == 1 && gpu.starts_with("0x") && gpu.trim() == stamp.trim()
+}
+
 // The Windows loader resolves winmm before main. Only the Apex copy of the
 // engine lives beside OptiScaler, leaving the standard renderer untouched.
 fn apex_engine(engine: &Path) -> Result<PathBuf> {
@@ -620,6 +631,10 @@ fn play_command(c: &Choices, game: &Path, engine: &Path, warm: bool) -> Result<C
         // are written to its settings by `keep`); the engine's own stays off.
         if choices::dlss5_addon_ini().is_some() {
             cmd.env("LARP_DLSS5", "off");
+        }
+        cmd.env_remove("LARP_F16_RTZ_CHECKED");
+        if std::env::var_os("LARP_F16_RTZ_CHECKED").is_none() && verified_rtz(engine) {
+            cmd.env("LARP_F16_RTZ_CHECKED", "1");
         }
         cmd.env_remove("LARP_RT_WHOLE");
     } else {
@@ -1020,11 +1035,6 @@ fn keep(c: &Choices) -> Result<()> {
             std::fs::write(&ini, new)?;
         }
     }
-    // Kerosene, when the player installed it: its menu on F12 in the K9 look.
-    // A failure here never keeps the game from starting.
-    if let Some(dir) = kerosene::data_dir() {
-        let _ = kerosene::sync(&dir);
-    }
     Ok(())
 }
 
@@ -1141,6 +1151,18 @@ mod tests {
     fn missing_apex_cannot_silently_launch_a_different_generator() {
         let path = std::env::temp_dir().join(format!("missing-k9-{}/darner.exe", std::process::id()));
         assert!(apex_engine(&path).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires a locally qualified NVIDIA test fixture"]
+    fn verified_conversion_matches_for_warmup_and_gameplay() {
+        let engine = PathBuf::from(std::env::var_os("K9_RTZ_TEST_ENGINE").unwrap());
+        let c = Choices::read("fg_type=dlss", "dlss_mode=quality\ndlss_framegen=2");
+        for warm in [true, false] {
+            let cmd = play_command(&c, Path::new("game_scarlett_master.exe"), &engine, warm).unwrap();
+            assert!(cmd.get_envs().any(|(k,v)| k == "LARP_F16_RTZ_CHECKED" && v == Some("1".as_ref())));
+        }
+        assert!(!verified_rtz(&engine.join("unqualified/darner.exe")));
     }
 
     #[test]
